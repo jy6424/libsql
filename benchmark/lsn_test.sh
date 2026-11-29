@@ -24,8 +24,11 @@ FAIL=0
 [ -f "$SQL" ] || { echo "no such sql file: $SQL"; exit 2; }
 
 # benchtest is cheap, so always rebuild it rather than trust its mtime.
-cc benchtest.c -o benchtest -L$LIB -llibsql -O2 \
-  || { echo "failed to build benchtest"; exit 2; }
+# -I.. is for the generated headers (parse.h, opcodes.h, sqlite3.h) that the
+# build leaves in the repo root.  The Makefile leans on C_INCLUDE_PATH, which
+# make does not export to recipe shells, so say it explicitly here.
+cc benchtest.c -o benchtest -I.. -I../src -L$LIB -llibsql -O2 \
+  || { echo "failed to build benchtest (is the library built? (cd .. && make -j))"; exit 2; }
 
 # The library is not cheap, so just check it is not older than the sources
 # that matter.  A stale .so is the one failure mode that makes every check

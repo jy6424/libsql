@@ -137,7 +137,9 @@ int corruptPageError(int lineno, MemPage *p){
   char *zMsg;
   sqlite3BeginBenignMalloc();
   zMsg = sqlite3_mprintf("database corruption page %u of %s",
-             p->pgno, sqlite3PagerFilename(p->pBt->pPager, 0)
+             p->pgno, p->pBt->pPager
+                        ? sqlite3PagerFilename(p->pBt->pPager, 0)
+                        : "a page being replayed"   /* no pager; see RedoPage */
   );
   sqlite3EndBenignMalloc();
   if( zMsg ){
@@ -1098,7 +1100,7 @@ static void ptrmapPut(BtShared *pBt, Pgno key, u8 eType, Pgno parent, int *pRC){
 
   if( eType!=pPtrmap[offset] || get4byte(&pPtrmap[offset+1])!=parent ){
     TRACE(("PTRMAP_UPDATE: %u->(%u,%u)\n", key, eType, parent));
-    *pRC= rc = sqlite3PagerWrite(pDbPage);
+    *pRC= rc = sqlite3PagerWriteWhole(pDbPage);
     if( rc==SQLITE_OK ){
       pPtrmap[offset] = eType;
       put4byte(&pPtrmap[offset+1], parent);
@@ -1593,6 +1595,218 @@ static void ptrmapPutOvflPtr(MemPage *pPage, MemPage *pSrc, u8 *pCell,int *pRC){
 #endif
 
 
+#define NN 1             /* Number of neighbors on either side of pPage */
+#define NB 3             /* (NN*2+1): Total pages involved in the balance */
+
+typedef struct CellArray CellArray;
+struct CellArray {
+  int nCell;              /* Number of cells in apCell[] */
+  MemPage *pRef;          /* Reference page */
+  u8 **apCell;            /* All cells begin balanced */
+  u16 *szCell;            /* Local size of all cells in apCell[] */
+  u8 *apEnd[NB*2];        /* MemPage.aDataEnd values */
+  int ixNx[NB*2];         /* Index of at which we move to the next apEnd[] */
+};
+
+/************** Physiological log replay: the detached page ****************/
+/*
+** A log record for a page says which page routine ran and with what
+** arguments, not which bytes moved.  Replaying one means running that
+** routine again - see sqlite3BtreeRedoPageOp() below for the dispatch, and
+** the longer comment there for why that is worth doing.
+**
+** The routines want a MemPage, which wants a BtShared and a pager page, but
+** recovery has only a raw page image.  A RedoPage supplies all three.  The
+** pager page is a fake - the routines only read pData, pgno, nRef and the
+** WRITEABLE flag from it - and it is never handed back to the pager.  Its
+** pCache stays null, which is how the code below tells a page being
+** replayed from a real one.
+*/
+typedef struct RedoPage RedoPage;
+struct RedoPage {
+  MemPage page;
+  BtShared bt;
+  PgHdr dbp;
+  /* Several page routines assert that a connection is reachable from the
+  ** page and read option flags off it.  A zeroed one answers "no options
+  ** set", which is what replay wants: the bytes have to come out the way
+  ** they went in, whatever the connection that wrote them had enabled. */
+  sqlite3 db;
+  u8 *aTmp;                     /* Page-sized scratch; see btreePageTemp() */
+};
+
+/*
+** Scratch space the size of a page.  Normally the pager lends it out, but a
+** detached page has no pager, so it carries its own.
+*/
+static u8 *btreePageTemp(MemPage *pPage){
+  if( pPage->pDbPage->pCache==0 ){
+    return ((RedoPage*)pPage)->aTmp;
+  }
+  return (u8*)sqlite3PagerTempSpace(pPage->pBt->pPager);
+}
+
+/* True while this page is being rebuilt by replay rather than by a writer.
+** Replay runs the same routines, so they must not log what they do. */
+#define btreeIsRedo(pPage)  ((pPage)->pDbPage->pCache==0)
+
+#ifdef LIBSQL_PLOG_VERIFY
+static void btreeRedoVerify(MemPage*, const u8*, int, const u8*);
+
+/* Keep the page as it stands, to replay against once the operation has run. */
+static u8 *btreeRedoSnap(MemPage *pPage){
+  u8 *a;
+  if( btreeIsRedo(pPage) ) return 0;
+  a = sqlite3_malloc((int)pPage->pBt->pageSize);
+  if( a ) memcpy(a, pPage->aData, pPage->pBt->pageSize);
+  return a;
+}
+#else
+# define btreeRedoSnap(X) 0
+#endif
+
+/*
+** Hand one operation record to the log, and in verify builds replay it at
+** once against aBefore and insist the result matches the page.  aBefore
+** comes from btreeRedoSnap() and is released here.
+*/
+static void btreeLogOp(
+  MemPage *pPage,                 /* The page the operation ran on */
+  u8 *aRec, int nRec,             /* The record describing it */
+  u8 *aBefore                     /* The page beforehand, or 0 */
+){
+  /* Some of the routines being recorded read btsFlags and leave different
+  ** bytes depending on it - freeSpace() wipes what it frees under
+  ** secure_delete, for one.  Replay builds its own BtShared and would not
+  ** have the flag, so every record carries it in the byte that is otherwise
+  ** only there to keep the arguments aligned.  Stamping it here rather than
+  ** in each caller is what keeps the next such routine from being missed. */
+  aRec[1] = (u8)((pPage->pBt->btsFlags & BTS_FAST_SECURE)!=0);
+  if( pPage->pBt->nPlogSuppress ){
+    /* Inside a larger operation that will reproduce this one on its own.
+    ** insertCell() may defragment the page on its way to finding room;
+    ** replaying the insert defragments again, so logging the defragment
+    ** too would apply it twice. */
+    sqlite3_free(aBefore);
+    return;
+  }
+  if( !btreeIsRedo(pPage) ){
+    sqlite3PagerWriteOp(pPage->pDbPage, aRec, nRec);
+  }
+#ifdef LIBSQL_PLOG_VERIFY
+  if( aBefore ){
+    btreeRedoVerify(pPage, aRec, nRec, aBefore);
+    sqlite3_free(aBefore);
+  }
+#else
+  UNUSED_PARAMETER(aBefore);
+#endif
+}
+
+/*
+** Record a four byte pointer written directly into a page.
+*/
+static void btreeLogWrite4(MemPage *pPage, int iOff, u32 v){
+  u8 aRec[8];
+  u8 *aBefore;
+  if( pPage->pBt->nPlogSuppress || btreeIsRedo(pPage) ) return;
+  aBefore = btreeRedoSnap(pPage);
+  aRec[0] = BTREE_OP_WRITE4;
+  aRec[1] = 0;
+  put2byte(&aRec[2], iOff);
+  put4byte(&aRec[4], v);
+  btreeLogOp(pPage, aRec, sizeof(aRec), aBefore);
+}
+
+/*
+** Log a page rebuilt from a list of cells.  The cells are read back off the
+** page rather than out of the array they came from: the array may point
+** into sibling pages that are themselves being rewritten, while the page
+** now holds exactly what replay has to reproduce.
+*/
+static void btreeLogRebuild(
+  MemPage *pPg,                   /* The page just rebuilt */
+  CellArray *pCArray,             /* Where the cells came from */
+  int iFirst,                     /* First cell of pCArray used */
+  int nCell,                      /* How many */
+  u8 *aBefore                     /* The page beforehand, or 0 */
+){
+  u8 *aRec;
+  int i, n = 4;
+  int nAlloc;
+
+  if( pPg->pBt->nPlogSuppress || nCell<=0 ){
+    sqlite3_free(aBefore);
+    return;
+  }
+  nAlloc = 4 + (int)pPg->pBt->pageSize;
+  aRec = sqlite3_malloc(nAlloc);
+  if( aRec==0 ){
+    sqlite3_free(aBefore);
+    return;                       /* the page falls back to whole */
+  }
+  aRec[0] = BTREE_OP_REBUILD;
+  aRec[1] = 0;
+  put2byte(&aRec[2], nCell);
+  for(i=0; i<nCell; i++){
+    int off = get2byte(&pPg->aCellIdx[2*i]);
+    int sz = pCArray->szCell[iFirst+i];
+    if( sz<=0 || off<0 || off+sz>(int)pPg->pBt->usableSize
+     || n+2+sz>nAlloc
+    ){
+      sqlite3_free(aRec);
+      sqlite3_free(aBefore);
+      return;
+    }
+    put2byte(&aRec[n], sz);
+    n += 2;
+    memcpy(&aRec[n], &pPg->aData[off], sz);
+    n += sz;
+  }
+  btreeLogOp(pPg, aRec, n, aBefore);
+  sqlite3_free(aRec);
+}
+
+/*
+** Log the insert of one cell.  The bytes recorded are the ones that landed
+** on the page, which for insertCell() means the child pointer has already
+** replaced the first four, so replay can hand them straight back.
+*/
+static void btreeLogInsertCell(
+  MemPage *pPage,                 /* The page inserted into */
+  int i,                          /* Cell index it went in at */
+  int sz,                         /* Bytes of cell */
+  Pgno iChild,                    /* Child pointer, 0 for the fast variant */
+  int isFast,                     /* True if insertCellFast() ran */
+  int nFreeIn,                    /* pPage->nFree on the way in */
+  int idxAt,                      /* Where it landed, for diagnostics */
+  const u8 *aCell,                /* The cell as it now sits on the page */
+  u8 *aBefore                     /* The page beforehand, or 0 */
+){
+  u8 *aRec;
+  if( pPage->pBt->nPlogSuppress || sz<=0 || sz>(int)pPage->pBt->pageSize ){
+    sqlite3_free(aBefore);
+    return;
+  }
+  aRec = sqlite3_malloc(16 + sz);
+  if( aRec==0 ){
+    sqlite3_free(aBefore);
+    return;                       /* the page falls back to whole */
+  }
+  aRec[0] = BTREE_OP_INSERT_CELL;
+  aRec[1] = 0;
+  put2byte(&aRec[2], i);
+  put2byte(&aRec[4], sz);
+  aRec[6] = (u8)isFast;
+  aRec[7] = 0;
+  put4byte(&aRec[8], iChild);
+  put2byte(&aRec[12], nFreeIn);
+  put2byte(&aRec[14], idxAt);
+  memcpy(&aRec[16], aCell, sz);
+  btreeLogOp(pPage, aRec, 16+sz, aBefore);
+  sqlite3_free(aRec);
+}
+
 /*
 ** Defragment the page given. This routine reorganizes cells within the
 ** page so that there are no free-blocks on the free-block list.
@@ -1620,12 +1834,16 @@ static int defragmentPage(MemPage *pPage, int nMaxFrag){
   int iCellFirst;            /* First allowable cell index */
   int iCellLast;             /* Last possible cell index */
   int iCellStart;            /* First cell offset in input */
+  u8 *aBefore;               /* The page before the move, in verify builds */
 
   assert( sqlite3PagerIswriteable(pPage->pDbPage) );
   assert( pPage->pBt!=0 );
   assert( pPage->pBt->usableSize <= SQLITE_MAX_PAGE_SIZE );
   assert( pPage->nOverflow==0 );
   assert( sqlite3_mutex_held(pPage->pBt->mutex) );
+  /* The corrupt-page exits below drop this.  They abandon the transaction,
+  ** and outside a verify build there is nothing here to drop. */
+  aBefore = btreeRedoSnap(pPage);
   data = pPage->aData;
   hdr = pPage->hdrOffset;
   cellOffset = pPage->cellOffset;
@@ -1681,7 +1899,7 @@ static int defragmentPage(MemPage *pPage, int nMaxFrag){
   iCellLast = usableSize - 4;
   iCellStart = get2byte(&data[hdr+5]);
   if( nCell>0 ){
-    temp = sqlite3PagerTempSpace(pPage->pBt->pPager);
+    temp = btreePageTemp(pPage);
     memcpy(temp, data, usableSize);
     src = temp;
     for(i=0; i<nCell; i++){
@@ -1722,6 +1940,20 @@ defragment_out:
   data[hdr+2] = 0;
   memset(&data[iCellFirst], 0, cbrk-iCellFirst);
   assert( sqlite3PagerIswriteable(pPage->pDbPage) );
+  /* This moved nearly every byte on the page, and the log would otherwise
+  ** have to carry all of them.  As an operation it is two numbers. */
+  {
+    u8 aRec[4];
+    aRec[0] = BTREE_OP_DEFRAG;
+    aRec[1] = 0;
+    /* nMaxFrag is signed and the callers do pass negative values: balance
+    ** uses -1, and allocateSpace computes MIN(4, nFree-(2+nByte)).  It picks
+    ** between two branches that leave the page differently arranged, so the
+    ** sign has to survive the round trip - stored unsigned, -1 arrives as
+    ** 65535 and the replay takes the branch the writer did not. */
+    put2byte(&aRec[2], (u16)(i16)nMaxFrag);
+    btreeLogOp(pPage, aRec, sizeof(aRec), aBefore);
+  }
   return SQLITE_OK;
 }
 
@@ -2263,6 +2495,8 @@ static void zeroPage(MemPage *pPage, int flags){
   BtShared *pBt = pPage->pBt;
   u8 hdr = pPage->hdrOffset;
   u16 first;
+  u8 *aBefore = btreeRedoSnap(pPage);
+  u8 aRec[6];
 
   assert( sqlite3PagerPagenumber(pPage->pDbPage)==pPage->pgno || CORRUPT_DB );
   assert( sqlite3PagerGetExtra(pPage->pDbPage) == (void*)pPage );
@@ -2288,6 +2522,13 @@ static void zeroPage(MemPage *pPage, int flags){
   pPage->maskPage = (u16)(pBt->pageSize - 1);
   pPage->nCell = 0;
   pPage->isInit = 1;
+  /* BTS_FAST_SECURE decides whether the rest of the page is wiped, so it
+  ** travels with the record: replay has no connection to read it from. */
+  aRec[0] = BTREE_OP_ZERO_PAGE;
+  aRec[1] = 0;
+  put2byte(&aRec[2], flags);
+  put2byte(&aRec[4], (pBt->btsFlags & BTS_FAST_SECURE)!=0);
+  btreeLogOp(pPage, aRec, sizeof(aRec), aBefore);
 }
 
 
@@ -6781,7 +7022,7 @@ static int freePage2(BtShared *pBt, MemPage *pMemPage, Pgno iPage){
   }
 
   /* Increment the free page count on pPage1 */
-  rc = sqlite3PagerWrite(pPage1->pDbPage);
+  rc = sqlite3PagerWriteWhole(pPage1->pDbPage);
   if( rc ) goto freepage_out;
   nFree = get4byte(&pPage1->aData[36]);
   put4byte(&pPage1->aData[36], nFree+1);
@@ -6791,7 +7032,7 @@ static int freePage2(BtShared *pBt, MemPage *pMemPage, Pgno iPage){
     ** always fully overwrite deleted information with zeros.
     */
     if( (!pPage && ((rc = btreeGetPage(pBt, iPage, &pPage, 0))!=0) )
-     ||            ((rc = sqlite3PagerWrite(pPage->pDbPage))!=0)
+     ||            ((rc = sqlite3PagerWriteWhole(pPage->pDbPage))!=0)
     ){
       goto freepage_out;
     }
@@ -6852,7 +7093,7 @@ static int freePage2(BtShared *pBt, MemPage *pMemPage, Pgno iPage){
       ** order that database files created by newer versions of SQLite can be
       ** read by older versions of SQLite.
       */
-      rc = sqlite3PagerWrite(pTrunk->pDbPage);
+      rc = sqlite3PagerWriteWhole(pTrunk->pDbPage);
       if( rc==SQLITE_OK ){
         put4byte(&pTrunk->aData[4], nLeaf+1);
         put4byte(&pTrunk->aData[8+nLeaf*4], iPage);
@@ -6875,7 +7116,7 @@ static int freePage2(BtShared *pBt, MemPage *pMemPage, Pgno iPage){
   if( pPage==0 && SQLITE_OK!=(rc = btreeGetPage(pBt, iPage, &pPage, 0)) ){
     goto freepage_out;
   }
-  rc = sqlite3PagerWrite(pPage->pDbPage);
+  rc = sqlite3PagerWriteWhole(pPage->pDbPage);
   if( rc!=SQLITE_OK ){
     goto freepage_out;
   }
@@ -7195,6 +7436,8 @@ static void dropCell(MemPage *pPage, int idx, int sz, int *pRC){
   u8 *ptr;        /* Used to move bytes around within data[] */
   int rc;         /* The return code */
   int hdr;        /* Beginning of the header.  0 most pages.  100 page 1 */
+  u8 *aBefore = 0;
+  u8 aRec[6];
 
   if( *pRC ) return;
   assert( idx>=0 );
@@ -7204,6 +7447,7 @@ static void dropCell(MemPage *pPage, int idx, int sz, int *pRC){
   assert( sqlite3_mutex_held(pPage->pBt->mutex) );
   assert( pPage->nFree>=0 );
   data = pPage->aData;
+  aBefore = btreeRedoSnap(pPage);
   ptr = &pPage->aCellIdx[2*idx];
   assert( pPage->pBt->usableSize > (u32)(ptr-data) );
   pc = get2byte(ptr);
@@ -7212,11 +7456,13 @@ static void dropCell(MemPage *pPage, int idx, int sz, int *pRC){
   testcase( pc+sz==pPage->pBt->usableSize );
   if( pc+sz > pPage->pBt->usableSize ){
     *pRC = SQLITE_CORRUPT_BKPT;
+    sqlite3_free(aBefore);
     return;
   }
   rc = freeSpace(pPage, pc, sz);
   if( rc ){
     *pRC = rc;
+    sqlite3_free(aBefore);
     return;
   }
   pPage->nCell--;
@@ -7231,7 +7477,324 @@ static void dropCell(MemPage *pPage, int idx, int sz, int *pRC){
     put2byte(&data[hdr+3], pPage->nCell);
     pPage->nFree += 2;
   }
+  aRec[0] = BTREE_OP_DROP_CELL;
+  aRec[1] = 0;
+  put2byte(&aRec[2], idx);
+  put2byte(&aRec[4], sz);
+  btreeLogOp(pPage, aRec, sizeof(aRec), aBefore);
 }
+
+/************** Physiological log replay *************************************/
+/*
+** A log record for a page says which page routine ran and with what
+** arguments, not which bytes moved.  dropCell() is the clearest case: two
+** numbers describe a change whose bytes are scattered across the page
+** header, the cell index array and the freeblock list.
+**
+** Replaying such a record means running the same routine again.  Those
+** routines want a MemPage, which wants a BtShared and a pager page, but
+** recovery has only a raw page image.  A RedoPage supplies all three.  The
+** pager page is a fake - the routines below only ever read pData, pgno,
+** nRef and the WRITEABLE flag from it, and it is never handed back to the
+** pager - and the BtShared carries only the geometry the page format
+** depends on.  A NULL mutex satisfies sqlite3_mutex_held().
+**
+** Replay must reproduce the original bytes exactly, not merely an
+** equivalent page: delta frames elsewhere in the log are computed against
+** the database file, so a page that differs by even its free-space layout
+** would silently poison every later delta.  Build with LIBSQL_PLOG_VERIFY
+** to have each operation replayed as it is written and the two images
+** compared - see btreeRedoVerify().
+*/
+/* Routines the dispatch below re-runs, defined further down. */
+static int insertCell(MemPage*, int, u8*, int, u8*, Pgno);
+static int insertCellFast(MemPage*, int, u8*, int);
+static int rebuildPage(CellArray*, int, int, MemPage*);
+
+/*
+** btreeInitPage() without the parts recovery cannot satisfy: the assert()s
+** tying the page to a live DbPage, and the optional cell-size check, which
+** reads flags off the database connection.
+*/
+static int btreeRedoInitPage(MemPage *pPage){
+  u8 *data;
+  BtShared *pBt = pPage->pBt;
+
+  assert( pPage->isInit==0 );
+  data = pPage->aData + pPage->hdrOffset;
+  if( decodeFlags(pPage, data[0]) ) return SQLITE_CORRUPT_BKPT;
+  pPage->maskPage = (u16)(pBt->pageSize - 1);
+  pPage->nOverflow = 0;
+  pPage->cellOffset = pPage->hdrOffset + 8 + pPage->childPtrSize;
+  pPage->aCellIdx = data + pPage->childPtrSize + 8;
+  pPage->aDataEnd = pPage->aData + pBt->pageSize;
+  pPage->aDataOfst = pPage->aData + pPage->childPtrSize;
+  pPage->nCell = get2byte(&data[3]);
+  if( pPage->nCell>MX_CELL(pBt) ) return SQLITE_CORRUPT_BKPT;
+  pPage->nFree = -1;            /* not yet computed */
+  pPage->isInit = 1;
+  return SQLITE_OK;
+}
+
+/*
+** Dress aData up as a page the btree routines will work on.
+*/
+static int btreeRedoAttach(
+  RedoPage *p,                    /* Storage for the three objects */
+  u8 *aData,                      /* The raw page image, szPage bytes */
+  int szPage,                     /* Database page size */
+  int nReserve,                   /* Reserved bytes at the end of each page */
+  Pgno pgno                       /* Which page this is */
+){
+  memset(p, 0, sizeof(*p));
+  p->bt.pageSize = (u32)szPage;
+  p->bt.usableSize = (u32)(szPage - nReserve);
+  /* The same derivation sqlite3BtreeSetPageSize() makes. */
+  p->bt.maxLocal = (u16)((p->bt.usableSize-12)*64/255 - 23);
+  p->bt.minLocal = (u16)((p->bt.usableSize-12)*32/255 - 23);
+  p->bt.maxLeaf  = (u16)(p->bt.usableSize - 35);
+  p->bt.minLeaf  = (u16)((p->bt.usableSize-12)*32/255 - 23);
+  p->bt.max1bytePayload = p->bt.maxLocal>127 ? 127 : (u8)p->bt.maxLocal;
+  p->bt.db = &p->db;
+
+  p->dbp.pData = aData;
+  p->dbp.pgno = pgno;
+  p->dbp.nRef = 1;              /* keeps sqlite3PagerGetData() off pPager */
+  p->dbp.flags = PGHDR_WRITEABLE;
+  p->dbp.pExtra = (void*)&p->page;
+
+  p->page.pBt = &p->bt;
+  p->page.pDbPage = &p->dbp;
+  p->page.aData = aData;
+  p->page.pgno = pgno;
+  p->page.hdrOffset = pgno==1 ? 100 : 0;
+  p->page.isInit = 0;
+  return SQLITE_OK;
+}
+
+/*
+** Apply one log record to the page image in aData.  Returns SQLITE_OK when
+** the page now holds what it held after the original operation.
+*/
+int sqlite3BtreeRedoPageOp(
+  u8 *aData,                      /* Page image to update in place */
+  int szPage,                     /* Database page size */
+  int nReserve,                   /* Reserved bytes at the end of each page */
+  Pgno pgno,                      /* Which page this is */
+  const u8 *aRec,                 /* The record */
+  int nRec                        /* Bytes in aRec */
+){
+  RedoPage *p;
+  int rc;
+
+  if( nRec<1 ) return SQLITE_CORRUPT_BKPT;
+  /* Heap, not stack: the embedded connection makes this object kilobytes
+  ** wide, and replay runs from inside page routines that are already deep. */
+  p = sqlite3_malloc(sizeof(*p) + szPage);
+  if( p==0 ) return SQLITE_NOMEM_BKPT;
+  rc = btreeRedoAttach(p, aData, szPage, nReserve, pgno);
+  p->aTmp = (u8*)&p[1];           /* the page-sized tail of the allocation */
+
+  /* Put back the flags the writer ran under - see btreeLogOp(). */
+  if( aRec[1] & 1 ) p->bt.btsFlags |= BTS_FAST_SECURE;
+
+  if( rc==SQLITE_OK ){
+    switch( aRec[0] ){
+      case BTREE_OP_ZERO_PAGE: {
+        /* This one builds the page rather than editing it, so the image it
+        ** lands on need not parse - and for a page being created it will
+        ** not.  No btreeRedoInitPage() here. */
+        if( nRec!=6 ){
+          rc = SQLITE_CORRUPT_BKPT;
+          break;
+        }
+        /* aRec[4..5] carried this before every record did; kept because the
+        ** record length is checked against it. */
+        if( get2byte(&aRec[4]) ) p->bt.btsFlags |= BTS_FAST_SECURE;
+        zeroPage(&p->page, get2byte(&aRec[2]));
+        break;
+      }
+
+      /* Everything below edits an existing page, so it has to be parsed
+      ** first, and the routines want nFree, which parsing leaves unknown. */
+      case BTREE_OP_DROP_CELL: {
+        if( nRec!=6 ){
+          rc = SQLITE_CORRUPT_BKPT;
+          break;
+        }
+        rc = btreeRedoInitPage(&p->page);
+        if( rc==SQLITE_OK ) rc = btreeComputeFreeSpace(&p->page);
+        if( rc==SQLITE_OK ){
+          int idx = get2byte(&aRec[2]);
+          /* A record is only ever applied to the page it was written
+          ** against, so an index past the end means the page is not that
+          ** one.  Say so rather than trusting it into dropCell(). */
+          if( idx>=p->page.nCell ){
+            rc = SQLITE_CORRUPT_BKPT;
+          }else{
+            dropCell(&p->page, idx, get2byte(&aRec[4]), &rc);
+          }
+        }
+        break;
+      }
+      case BTREE_OP_INSERT_CELL: {
+        int i, sz, isFast;
+        Pgno iChild;
+        if( nRec<16 ){ rc = SQLITE_CORRUPT_BKPT; break; }
+        i = get2byte(&aRec[2]);
+        sz = get2byte(&aRec[4]);
+        isFast = aRec[6];
+        iChild = get4byte(&aRec[8]);
+        if( nRec!=16+sz ){ rc = SQLITE_CORRUPT_BKPT; break; }
+        rc = btreeRedoInitPage(&p->page);
+        if( rc==SQLITE_OK ){
+          /* Use the writer's value, not one recomputed from the bytes: it
+          ** is what allocateSpace() measured its defragment threshold
+          ** against, and that decides the page's free-space layout. */
+          p->page.nFree = get2byte(&aRec[12]);
+        }
+        if( rc==SQLITE_OK ){
+          /* The cell bytes are the ones that reached the page, so the child
+          ** pointer the routine writes over the first four lands back on
+          ** the same value. */
+          u8 *aCell = sqlite3_malloc(sz);
+          if( aCell==0 ){
+            rc = SQLITE_NOMEM_BKPT;
+          }else{
+            memcpy(aCell, &aRec[16], sz);
+            if( isFast ){
+              rc = insertCellFast(&p->page, i, aCell, sz);
+            }else{
+              rc = insertCell(&p->page, i, aCell, sz, 0, iChild);
+            }
+            sqlite3_free(aCell);
+          }
+        }
+        break;
+      }
+      case BTREE_OP_WRITE4: {
+        int iOff;
+        if( nRec!=8 ){ rc = SQLITE_CORRUPT_BKPT; break; }
+        iOff = get2byte(&aRec[2]);
+        if( iOff<0 || iOff+4>szPage ){ rc = SQLITE_CORRUPT_BKPT; break; }
+        /* Straight into the bytes: the page need not parse for this. */
+        put4byte(&aData[iOff], get4byte(&aRec[4]));
+        break;
+      }
+      case BTREE_OP_REBUILD: {
+        CellArray arr;
+        u8 **apCell = 0;
+        u16 *szCell = 0;
+        int nCell, i, at = 4;
+        if( nRec<4 ){ rc = SQLITE_CORRUPT_BKPT; break; }
+        nCell = get2byte(&aRec[2]);
+        if( nCell<=0 ){ rc = SQLITE_CORRUPT_BKPT; break; }
+        rc = btreeRedoInitPage(&p->page);
+        if( rc!=SQLITE_OK ) break;
+        apCell = sqlite3_malloc(nCell*(int)(sizeof(u8*)+sizeof(u16)));
+        if( apCell==0 ){ rc = SQLITE_NOMEM_BKPT; break; }
+        szCell = (u16*)&apCell[nCell];
+        for(i=0; i<nCell; i++){
+          int sz;
+          if( at+2>nRec ){ rc = SQLITE_CORRUPT_BKPT; break; }
+          sz = get2byte(&aRec[at]);
+          at += 2;
+          if( sz<=0 || at+sz>nRec ){ rc = SQLITE_CORRUPT_BKPT; break; }
+          apCell[i] = (u8*)&aRec[at];
+          szCell[i] = (u16)sz;
+          at += sz;
+        }
+        if( rc==SQLITE_OK ){
+          memset(&arr, 0, sizeof(arr));
+          arr.nCell = nCell;
+          arr.pRef = &p->page;
+          arr.apCell = apCell;
+          arr.szCell = szCell;
+          /* Every cell is in the record, not in a sibling page, so one
+          ** segment covering all of them is the whole story. */
+          for(i=0; i<NB*2; i++){
+            arr.apEnd[i] = (u8*)&aRec[nRec];
+            arr.ixNx[i] = nCell+1;
+          }
+          rc = rebuildPage(&arr, 0, nCell, &p->page);
+        }
+        sqlite3_free(apCell);
+        break;
+      }
+      case BTREE_OP_DEFRAG: {
+        if( nRec!=4 ){
+          rc = SQLITE_CORRUPT_BKPT;
+          break;
+        }
+        rc = btreeRedoInitPage(&p->page);
+        if( rc==SQLITE_OK ) rc = btreeComputeFreeSpace(&p->page);
+        if( rc==SQLITE_OK ){
+          rc = defragmentPage(&p->page, (i16)get2byte(&aRec[2]));
+        }
+        break;
+      }
+      default:
+        rc = SQLITE_CORRUPT_BKPT;
+        break;
+    }
+  }
+  sqlite3_free(p);
+  return rc;
+}
+
+#ifdef LIBSQL_PLOG_VERIFY
+/*
+** How many records have been replayed and checked.  Reported at exit so a
+** run that silently verified nothing is not mistaken for a clean one.
+*/
+u64 btreeRedoNVerify = 0;
+static int btreeRedoReportDone = 0;
+
+static void btreeRedoReport(void){
+  fprintf(stderr, "plog-redo: verified=%llu ops\n",
+          (unsigned long long)btreeRedoNVerify);
+  fflush(stderr);
+}
+
+/*
+** Replay aRec against a copy of the page as it was before the operation and
+** insist the result matches the page as it is now.  A mismatch is not a
+** performance problem to be noted and moved past - it means recovery would
+** rebuild a page that never existed, so stop here where the cause is still
+** on the stack.
+*/
+static void btreeRedoVerify(
+  MemPage *pPage,                 /* The page, after the operation */
+  const u8 *aRec, int nRec,       /* The record describing the operation */
+  const u8 *aBefore               /* The page as it was before */
+){
+  int szPage = (int)pPage->pBt->pageSize;
+  int nReserve = szPage - (int)pPage->pBt->usableSize;
+  u8 *aCopy = sqlite3_malloc(szPage);
+  int rc;
+
+  if( aCopy==0 ) return;          /* out of memory is not a mismatch */
+  if( btreeRedoReportDone==0 ){
+    btreeRedoReportDone = 1;
+    atexit(btreeRedoReport);
+  }
+  btreeRedoNVerify++;
+  memcpy(aCopy, aBefore, szPage);
+  rc = sqlite3BtreeRedoPageOp(aCopy, szPage, nReserve, pPage->pgno,
+                              aRec, nRec);
+  if( rc!=SQLITE_OK || memcmp(aCopy, pPage->aData, szPage)!=0 ){
+    int i, iFirst = -1;
+    for(i=0; i<szPage && iFirst<0; i++){
+      if( aCopy[i]!=pPage->aData[i] ) iFirst = i;
+    }
+    fprintf(stderr,
+      "plog redo mismatch: page=%u op=%d rc=%d first differing byte=%d\n",
+      (unsigned)pPage->pgno, aRec[0], rc, iFirst);
+    abort();
+  }
+  sqlite3_free(aCopy);
+}
+#endif /* LIBSQL_PLOG_VERIFY */
 
 /*
 ** Insert a new cell on pPage at cell index "i".  pCell points to the
@@ -7265,6 +7828,9 @@ static int insertCell(
   int j;            /* Loop counter */
   u8 *data;         /* The content of the whole page */
   u8 *pIns;         /* The point in pPage->aCellIdx[] where no cell inserted */
+  u8 *aBefore = 0;  /* The page before the insert, in verify builds */
+  int nFreeIn = 0;  /* pPage->nFree as allocateSpace() saw it */
+  const int isFast = 0;
 
   assert( i>=0 && i<=pPage->nCell+pPage->nOverflow );
   assert( MX_CELL(pPage->pBt)<=10921 );
@@ -7297,15 +7863,21 @@ static int insertCell(
     assert( j==0 || pPage->aiOvfl[j-1]<(u16)i ); /* Overflows in sorted order */
     assert( j==0 || i==pPage->aiOvfl[j-1]+1 );   /* Overflows are sequential */
   }else{
-    int rc = sqlite3PagerWrite(pPage->pDbPage);
+    int rc = sqlite3PagerWriteDelta(pPage->pDbPage);
     if( NEVER(rc!=SQLITE_OK) ){
       return rc;
     }
     assert( sqlite3PagerIswriteable(pPage->pDbPage) );
     data = pPage->aData;
     assert( &data[pPage->cellOffset]==pPage->aCellIdx );
+    aBefore = btreeRedoSnap(pPage);
+    nFreeIn = pPage->nFree;
+    /* allocateSpace() may defragment on its way to finding room.  Replaying
+    ** this insert defragments again, so that must not be logged too. */
+    pPage->pBt->nPlogSuppress++;
     rc = allocateSpace(pPage, sz, &idx);
-    if( rc ){ return rc; }
+    pPage->pBt->nPlogSuppress--;
+    if( rc ){ sqlite3_free(aBefore); return rc; }
     /* The allocateSpace() routine guarantees the following properties
     ** if it returns successfully */
     assert( idx >= 0 );
@@ -7326,6 +7898,8 @@ static int insertCell(
     /* increment the cell count */
     if( (++data[pPage->hdrOffset+4])==0 ) data[pPage->hdrOffset+3]++;
     assert( get2byte(&data[pPage->hdrOffset+3])==pPage->nCell || CORRUPT_DB );
+    btreeLogInsertCell(pPage, i, sz, iChild, isFast, nFreeIn, idx, &data[idx],
+                       aBefore);
 #ifndef SQLITE_OMIT_AUTOVACUUM
     if( pPage->pBt->autoVacuum ){
       int rc2 = SQLITE_OK;
@@ -7360,6 +7934,10 @@ static int insertCellFast(
   int j;            /* Loop counter */
   u8 *data;         /* The content of the whole page */
   u8 *pIns;         /* The point in pPage->aCellIdx[] where no cell inserted */
+  u8 *aBefore = 0;  /* The page before the insert, in verify builds */
+  int nFreeIn = 0;  /* pPage->nFree as allocateSpace() saw it */
+  const int isFast = 1;
+  const Pgno iChild = 0;
 
   assert( i>=0 && i<=pPage->nCell+pPage->nOverflow );
   assert( MX_CELL(pPage->pBt)<=10921 );
@@ -7387,15 +7965,21 @@ static int insertCellFast(
     assert( j==0 || pPage->aiOvfl[j-1]<(u16)i ); /* Overflows in sorted order */
     assert( j==0 || i==pPage->aiOvfl[j-1]+1 );   /* Overflows are sequential */
   }else{
-    int rc = sqlite3PagerWrite(pPage->pDbPage);
+    int rc = sqlite3PagerWriteDelta(pPage->pDbPage);
     if( rc!=SQLITE_OK ){
       return rc;
     }
     assert( sqlite3PagerIswriteable(pPage->pDbPage) );
     data = pPage->aData;
     assert( &data[pPage->cellOffset]==pPage->aCellIdx );
+    aBefore = btreeRedoSnap(pPage);
+    nFreeIn = pPage->nFree;
+    /* allocateSpace() may defragment on its way to finding room.  Replaying
+    ** this insert defragments again, so that must not be logged too. */
+    pPage->pBt->nPlogSuppress++;
     rc = allocateSpace(pPage, sz, &idx);
-    if( rc ){ return rc; }
+    pPage->pBt->nPlogSuppress--;
+    if( rc ){ sqlite3_free(aBefore); return rc; }
     /* The allocateSpace() routine guarantees the following properties
     ** if it returns successfully */
     assert( idx >= 0 );
@@ -7410,6 +7994,8 @@ static int insertCellFast(
     /* increment the cell count */
     if( (++data[pPage->hdrOffset+4])==0 ) data[pPage->hdrOffset+3]++;
     assert( get2byte(&data[pPage->hdrOffset+3])==pPage->nCell || CORRUPT_DB );
+    btreeLogInsertCell(pPage, i, sz, iChild, isFast, nFreeIn, idx, &data[idx],
+                       aBefore);
 #ifndef SQLITE_OMIT_AUTOVACUUM
     if( pPage->pBt->autoVacuum ){
       int rc2 = SQLITE_OK;
@@ -7441,8 +8027,7 @@ static int insertCellFast(
 ** But that is unlikely.  NB has been 3 since the inception of SQLite and
 ** we have never tested any other value.
 */
-#define NN 1             /* Number of neighbors on either side of pPage */
-#define NB 3             /* (NN*2+1): Total pages involved in the balance */
+/* NN and NB are defined above, next to CellArray which uses NB. */
 
 /*
 ** A CellArray object contains a cache of pointers and sizes for a
@@ -7507,15 +8092,7 @@ static int insertCellFast(
 ** entries, shift down.  The end result is that each ixNx[] entry should
 ** be larger than the previous
 */
-typedef struct CellArray CellArray;
-struct CellArray {
-  int nCell;              /* Number of cells in apCell[] */
-  MemPage *pRef;          /* Reference page */
-  u8 **apCell;            /* All cells begin balanced */
-  u16 *szCell;            /* Local size of all cells in apCell[] */
-  u8 *apEnd[NB*2];        /* MemPage.aDataEnd values */
-  int ixNx[NB*2];         /* Index of at which we move to the next apEnd[] */
-};
+/* CellArray is defined above, with the replay machinery that uses it. */
 
 /*
 ** Make sure the cell sizes at idx, idx+1, ..., idx+N-1 have been
@@ -7580,10 +8157,11 @@ static int rebuildPage(
   u32 j;                          /* Start of cell content area */
   int iEnd = i+nCell;             /* Loop terminator */
   u8 *pCellptr = pPg->aCellIdx;
-  u8 *pTmp = sqlite3PagerTempSpace(pPg->pBt->pPager);
+  u8 *pTmp = btreePageTemp(pPg);
   u8 *pData;
   int k;                          /* Current slot in pCArray->apEnd[] */
   u8 *pSrcEnd;                    /* Current pCArray->apEnd[k] value */
+  u8 *aBefore = btreeRedoSnap(pPg);
 
   assert( nCell>0 );
   assert( i<iEnd );
@@ -7601,18 +8179,25 @@ static int rebuildPage(
     u16 sz = pCArray->szCell[i];
     assert( sz>0 );
     if( SQLITE_WITHIN(pCell,aData+j,pEnd) ){
-      if( ((uptr)(pCell+sz))>(uptr)pEnd ) return SQLITE_CORRUPT_BKPT;
+      if( ((uptr)(pCell+sz))>(uptr)pEnd ){
+        sqlite3_free(aBefore);
+        return SQLITE_CORRUPT_BKPT;
+      }
       pCell = &pTmp[pCell - aData];
     }else if( (uptr)(pCell+sz)>(uptr)pSrcEnd
            && (uptr)(pCell)<(uptr)pSrcEnd
     ){
+      sqlite3_free(aBefore);
       return SQLITE_CORRUPT_BKPT;
     }
 
     pData -= sz;
     put2byte(pCellptr, (pData - aData));
     pCellptr += 2;
-    if( pData < pCellptr ) return SQLITE_CORRUPT_BKPT;
+    if( pData < pCellptr ){
+      sqlite3_free(aBefore);
+      return SQLITE_CORRUPT_BKPT;
+    }
     memmove(pData, pCell, sz);
     assert( sz==pPg->xCellSize(pPg, pCell) || CORRUPT_DB );
     i++;
@@ -7631,6 +8216,7 @@ static int rebuildPage(
   put2byte(&aData[hdr+3], pPg->nCell);
   put2byte(&aData[hdr+5], pData - aData);
   aData[hdr+7] = 0x00;
+  btreeLogRebuild(pPg, pCArray, iFirst, nCell, aBefore);
   return SQLITE_OK;
 }
 
@@ -7812,9 +8398,17 @@ static int editPage(
   int iNewEnd = iNew + nNew;
 
 #ifdef SQLITE_DEBUG
-  u8 *pTmp = sqlite3PagerTempSpace(pPg->pBt->pPager);
+  u8 *pTmp = btreePageTemp(pPg);
   memcpy(pTmp, aData, pPg->pBt->usableSize);
 #endif
+
+  /* Editing in place leaves freeblocks where a rebuild would have packed
+  ** the cells, so the two produce different bytes from the same cells.  A
+  ** log record has to reproduce the page exactly, so when operations are
+  ** being logged take the rebuild path and have one thing to replay. */
+  if( sqlite3PagerPlogOps(pPg->pBt->pPager) && !btreeIsRedo(pPg) ){
+    goto editpage_fail;
+  }
 
   /* Remove cells from the start and end of the page */
   assert( nCell>=0 );
@@ -8012,6 +8606,7 @@ static int balance_quick(MemPage *pParent, MemPage *pPage, u8 *pSpace){
 
     /* Set the right-child pointer of pParent to point to the new page. */
     put4byte(&pParent->aData[pParent->hdrOffset+8], pgnoNew);
+    btreeLogWrite4(pParent, pParent->hdrOffset+8, pgnoNew);
  
     /* Release the reference to the new page. */
     releasePage(pNew);
@@ -8095,6 +8690,10 @@ static void copyNodeContent(MemPage *pFrom, MemPage *pTo, int *pRC){
     assert( pFrom->nFree>=iToHdr );
     assert( get2byte(&aFrom[iFromHdr+5]) <= (int)pBt->usableSize );
  
+    /* What lands on pTo comes from another page, so no record shorter than
+    ** the page describes it. */
+    sqlite3PagerWriteWhole(pTo->pDbPage);
+
     /* Copy the b-tree node content from page pFrom to page pTo. */
     iData = get2byte(&aFrom[iFromHdr+5]);
     memcpy(&aTo[iData], &aFrom[iData], pBt->usableSize-iData);
@@ -8588,7 +9187,7 @@ static int balance_nonroot(
     if( i<nOld ){
       pNew = apNew[i] = apOld[i];
       apOld[i] = 0;
-      rc = sqlite3PagerWrite(pNew->pDbPage);
+      rc = sqlite3PagerWriteDelta(pNew->pDbPage);
       nNew++;
       if( sqlite3PagerPageRefcount(pNew->pDbPage)!=1+(i==(iParentIdx-nxDiv))
        && rc==SQLITE_OK
@@ -8674,6 +9273,8 @@ static int balance_nonroot(
   assert( nNew>=1 && nNew<=ArraySize(apNew) );
   assert( apNew[nNew-1]!=0 );
   put4byte(pRight, apNew[nNew-1]->pgno);
+  btreeLogWrite4(pParent, (int)(pRight - pParent->aData),
+                 apNew[nNew-1]->pgno);
 
   /* If the sibling pages are not leaves, ensure that the right-child pointer
   ** of the right-most new sibling page is set to the value that was
@@ -8681,6 +9282,7 @@ static int balance_nonroot(
   if( (pageFlags & PTF_LEAF)==0 && nOld!=nNew ){
     MemPage *pOld = (nNew>nOld ? apNew : apOld)[nOld-1];
     memcpy(&apNew[nNew-1]->aData[8], &pOld->aData[8], 4);
+    btreeLogWrite4(apNew[nNew-1], 8, get4byte(&pOld->aData[8]));
   }
 
   /* Make any required updates to pointer map entries associated with
@@ -8757,6 +9359,7 @@ static int balance_nonroot(
     pTemp = &aOvflSpace[iOvflSpace];
     if( !pNew->leaf ){
       memcpy(&pNew->aData[8], pCell, 4);
+      btreeLogWrite4(pNew, 8, get4byte(pCell));
     }else if( leafData ){
       /* If the tree is a leaf-data tree, and the siblings are leaves,
       ** then there is no divider cell in b.apCell[]. Instead, the divider
@@ -8974,7 +9577,7 @@ static int balance_deeper(MemPage *pRoot, MemPage **ppChild){
   ** page that will become the new right-child of pPage. Copy the contents
   ** of the node stored on pRoot into the new child page.
   */
-  rc = sqlite3PagerWrite(pRoot->pDbPage);
+  rc = sqlite3PagerWriteDelta(pRoot->pDbPage);
   if( rc==SQLITE_OK ){
     rc = allocateBtreePage(pBt,&pChild,&pgnoChild,pRoot->pgno,0);
     copyNodeContent(pRoot, pChild, &rc);
@@ -9003,6 +9606,7 @@ static int balance_deeper(MemPage *pRoot, MemPage **ppChild){
   /* Zero the contents of pRoot. Then install pChild as the right-child. */
   zeroPage(pRoot, pChild->aData[0] & ~PTF_LEAF);
   put4byte(&pRoot->aData[pRoot->hdrOffset+8], pgnoChild);
+  btreeLogWrite4(pRoot, pRoot->hdrOffset+8, pgnoChild);
 
   *ppChild = pChild;
   return SQLITE_OK;
@@ -9091,7 +9695,7 @@ static int balance(BtCursor *pCur){
       MemPage * const pParent = pCur->apPage[iPage-1];
       int const iIdx = pCur->aiIdx[iPage-1];
 
-      rc = sqlite3PagerWrite(pParent->pDbPage);
+      rc = sqlite3PagerWriteDelta(pParent->pDbPage);
       if( rc==SQLITE_OK && pParent->nFree<0 ){
         rc = btreeComputeFreeSpace(pParent);
       }
@@ -9189,7 +9793,12 @@ static int btreeOverwriteContent(
     int i;
     for(i=0; i<iAmt && pDest[i]==0; i++){}
     if( i<iAmt ){
-      int rc = sqlite3PagerWrite(pPage->pDbPage);
+      /* The extent is known here, so declare it.  An update that keeps the
+      ** value's length is written straight over the old bytes, and with
+      ** nothing said about it the log would carry no account of the change
+      ** at all. */
+      int rc = sqlite3PagerWriteRange(pPage->pDbPage,
+                 (int)((pDest + i) - pPage->aData), iAmt - i);
       if( rc ) return rc;
       memset(pDest + i, 0, iAmt - i);
     }
@@ -9203,7 +9812,8 @@ static int btreeOverwriteContent(
       iAmt = nData;
     }
     if( memcmp(pDest, ((u8*)pX->pData) + iOffset, iAmt)!=0 ){
-      int rc = sqlite3PagerWrite(pPage->pDbPage);
+      int rc = sqlite3PagerWriteRange(pPage->pDbPage,
+                 (int)(pDest - pPage->aData), iAmt);
       if( rc ) return rc;
       /* In a corrupt database, it is possible for the source and destination
       ** buffers to overlap.  This is harmless since the database is already
@@ -9526,7 +10136,7 @@ int sqlite3BtreeInsert(
     if( idx>=pPage->nCell ){
       return SQLITE_CORRUPT_PAGE(pPage);
     }
-    rc = sqlite3PagerWrite(pPage->pDbPage);
+    rc = sqlite3PagerWriteDelta(pPage->pDbPage);
     if( rc ){
       goto end_insert;
     }
@@ -9857,7 +10467,7 @@ int sqlite3BtreeDelete(BtCursor *pCur, u8 flags){
   /* Make the page containing the entry to be deleted writable. Then free any
   ** overflow pages associated with the entry and finally remove the cell
   ** itself from within the page.  */
-  rc = sqlite3PagerWrite(pPage->pDbPage);
+  rc = sqlite3PagerWriteDelta(pPage->pDbPage);
   if( rc ) return rc;
   BTREE_CLEAR_CELL(rc, pPage, pCell, info);
   dropCell(pPage, iCellIdx, info.nSize, &rc);
@@ -9889,7 +10499,7 @@ int sqlite3BtreeDelete(BtCursor *pCur, u8 flags){
     assert( MX_CELL_SIZE(pBt) >= nCell );
     pTmp = pBt->pTmpSpace;
     assert( pTmp!=0 );
-    rc = sqlite3PagerWrite(pLeaf->pDbPage);
+    rc = sqlite3PagerWriteDelta(pLeaf->pDbPage);
     if( rc==SQLITE_OK ){
       rc = insertCell(pPage, iCellIdx, pCell-4, nCell+4, pTmp, n);
     }
@@ -10067,7 +10677,7 @@ static int btreeCreateTable(Btree *p, Pgno *piTable, int createTabFlags){
       if( rc!=SQLITE_OK ){
         return rc;
       }
-      rc = sqlite3PagerWrite(pRoot->pDbPage);
+      rc = sqlite3PagerWriteDelta(pRoot->pDbPage);
       if( rc!=SQLITE_OK ){
         releasePage(pRoot);
         return rc;
@@ -10169,7 +10779,7 @@ static int clearDatabasePage(
   }
   if( freePageFlag ){
     freePage(pPage, &rc);
-  }else if( (rc = sqlite3PagerWrite(pPage->pDbPage))==0 ){
+  }else if( (rc = sqlite3PagerWriteWhole(pPage->pDbPage))==0 ){
     zeroPage(pPage, pPage->aData[hdr] | PTF_LEAF);
   }
 

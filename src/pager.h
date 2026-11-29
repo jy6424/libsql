@@ -163,7 +163,14 @@ void sqlite3PagerUnrefPageOne(DbPage*);
 
 /* Operations on page references. */
 int sqlite3PagerWrite(DbPage*);
+int sqlite3PagerWriteDelta(DbPage*);
 int sqlite3PagerWriteRange(DbPage*, int, int);
+int sqlite3PagerWriteOp(DbPage*, const unsigned char*, int);
+int sqlite3PagerPlogOps(Pager*);
+int sqlite3PagerWriteWhole(DbPage*);
+void sqlite3PagerFrameWritten(DbPage*);
+const unsigned char *sqlite3PagerOpRecord(DbPage*, unsigned int, int*,
+                                          unsigned int*);
 void sqlite3PagerDontWrite(DbPage*);
 int sqlite3PagerMovepage(Pager*,DbPage*,Pgno,int);
 int sqlite3PagerPageRefcount(DbPage*);

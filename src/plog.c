@@ -518,17 +518,17 @@ struct PlogCkptInfo {
 **   [24..27] u32 nFrame       total frame length, a multiple of 8
 **   [28..29] u16 nRange       number of {offset,length} pairs in the body
 **   [30]     u8  payloadType  PLOG_PT_*
-**   [31]     u8  unused
+**   [31]     u8  nReserve    reserved bytes per page, 0 when no page LSN
 **   [32..35] u32 iPrev        previous frame for this page in this log cycle,
 **                             or 0 when this is the page's first one
 **   [36..37] u16 nChain       deltas on top of the base, this one included
-**   [38..39] u16 unused
+**   [38..39] unused
 **   [40..43] u32 baseCkpt     log cycle of the database page this chain
 **   [44..47] u32 baseFrame    assumed as its base, or 0,0 for no claim
 **
-** The checksum covers bytes 0..7, then 24..48, then the whole body, so every
+** The checksum covers bytes 0..7, then 24..56, then the whole body, so every
 ** checksummed run stays a multiple of 8 as plogChecksumBytes() requires.
-** The body is always nFrame-40 bytes: padding written to reach a sector
+** The body is always nFrame-PLOG_FRAME_HDRSIZE bytes: padding to reach a sector
 ** boundary is part of it and is checksummed with it.
 **
 ** A PLOG_PT_RANGES frame carries only the bytes of the page that changed.
@@ -552,7 +552,51 @@ struct PlogCkptInfo {
 ** that does not carry that stamp.  Zero means the frame makes no claim, which
 ** is what a page that has never been stamped reads back as.
 */
-#define PLOG_FRAME_HDRSIZE 48
+#define PLOG_FRAME_HDRSIZE 56
+
+/*
+** A 16 bit checksum of a reconstructed page.
+**
+** Operation replay is not idempotent: applied twice, or applied to a version
+** it was not computed against, it produces a page that is structurally valid
+** and quietly wrong.  Neither the frame checksum nor the page LSN catches
+** that - the first covers the bytes of the log, the second only the version
+** the chain attaches to.  So every frame records what the page should come
+** out as, and plogReadPageContent() checks it.  That turns a silent wrong
+** answer into SQLITE_CORRUPT at the point it happens.
+*/
+static u32 plogPageCksum(const u8 *aPage, int nByte){
+  u32 s1 = 0xa5a5a5a5, s2 = 0x12345678;
+  int i;
+  for(i=0; i+3<nByte; i+=4){
+    s1 += (u32)aPage[i] | ((u32)aPage[i+1]<<8)
+        | ((u32)aPage[i+2]<<16) | ((u32)aPage[i+3]<<24);
+    s2 += s1;
+  }
+  for(; i<nByte; i++){ s2 += aPage[i]; s1 += s2; }
+  return s1 ^ s2;
+}
+
+/*
+** A page LSN as one comparable number.  {cycle, frame} is monotonic: the
+** frame counter rises within a cycle, and every path that moves it back -
+** a rollback, a savepoint undo, a log restart - raises the cycle first.  So
+** ordering them lexicographically says which of two versions of a page is
+** the later one, which is what the redo test needs.
+*/
+static u64 plogLsn(u32 nCkpt, u32 iFrame){
+  return ((u64)nCkpt<<32) | (u64)iFrame;
+}
+
+/*
+** What the read path had to cope with.  nBackfilled counts frames taken off
+** a chain because the database file already held them - after a clean run it
+** stays near zero, and after a crash during a checkpoint it does not, which
+** is the one case nBackfill cannot describe.
+*/
+static struct PlogReadStat {
+  u64 nBackfilled;
+} plogReadStat;
 
 /* Bytes at the end of a page holding {u32 nCkpt, u32 iFrame}.  Kept in step
 ** with PAGER_PLOG_LSN_SZ in pager.c, which reserves and declares the slot. */
@@ -575,27 +619,55 @@ static struct PlogWriteStat {
   ** counters say how often each case comes up. */
   u64 nRepeat;                /* Frames for a page already in the log */
   u64 nDelta;                 /* Frames that carried ranges, not a page */
+  u64 nOpFrame;               /* Of those, frames that also carried ops */
+  u64 nOpRec;                 /* Operation records in them */
+  u64 nUnrooted;              /* Whole because the page left the file behind */
   int isInit;
 } plogWriteStat;
 
 static void plogWriteReport(void){
   struct PlogWriteStat *p = &plogWriteStat;
   if( p->nFrame==0 ) return;
+  if( plogReadStat.nBackfilled ){
+    fprintf(stderr, "plog-read:  chain frames already in the db file=%llu\n",
+            (unsigned long long)plogReadStat.nBackfilled);
+  }
   fprintf(stderr,
     "plog-wrote: frames=%llu (%.1fMB)  %.0fB/frame  commits=%llu\n"
-    "            delta=%llu (%.1f%%)  whole-page=%llu  repeat-in-cycle=%llu\n",
+    "            delta=%llu (%.1f%%)  whole-page=%llu  repeat-in-cycle=%llu\n"
+    "            op-frames=%llu  op-records=%llu  unrooted=%llu\n",
     (unsigned long long)p->nFrame, p->nByte/1048576.0,
     (double)p->nByte/(double)p->nFrame,
     (unsigned long long)p->nCommit,
     (unsigned long long)p->nDelta, 100.0*p->nDelta/(double)p->nFrame,
     (unsigned long long)(p->nFrame - p->nDelta),
-    (unsigned long long)p->nRepeat);
+    (unsigned long long)p->nRepeat,
+    (unsigned long long)p->nOpFrame,
+    (unsigned long long)p->nOpRec,
+    (unsigned long long)p->nUnrooted);
   fflush(stderr);
 }
 
 /* Values for the payloadType byte. */
+/*
+** PLOG_PT_OPS carries what was done to the page rather than what its bytes
+** became: a run of operation records for btree.c to re-run, then the same
+** range table and bytes a PLOG_PT_RANGES body holds.
+**
+**   u16 nOp
+**   nOp records, each u16 nRec followed by nRec bytes, padded to even
+**   then the PLOG_PT_RANGES body: 4*nRange table, then the range bytes
+**
+** Operations go first because the ranges carry the page's final bytes -
+** they are read off the page as the frame is assembled, not when they were
+** declared - so applying them last always lands on the right values.
+**
+** Unlike a range, re-running an operation is not idempotent, so a PT_OPS
+** frame is only ever applied to a page whose LSN says it has not seen it.
+*/
 #define PLOG_PT_FULL   0    /* body is the whole page, as wal.c writes it */
 #define PLOG_PT_RANGES 1    /* body is nRange x {u16 off, u16 len} then bytes */
+#define PLOG_PT_OPS    2    /* body is operation records, then a RANGES body */
 
 /* Deltas allowed to pile up on one page before a whole page is written
 ** again.  Reading the page costs one frame header read per link, so this is
@@ -634,7 +706,7 @@ static void plogWriteReport(void){
 static i64 plogFrameOffset(Wal *pWal, u32 iFrame);
 static int plogFrameRecord(Wal *pWal, u32 iFrame, i64 iOff);
 static void plogFrameForget(Wal *pWal, u32 nKeep);
-static int plogReadPageContent(Wal*, u32 iRead, int szPage, u8 *pOut);
+static int plogReadPageContent(Wal*, u32 iRead, int szPage, u8 *pOut, u32);
 
 /*
 ** Candidate values for Wal.exclusiveMode.
@@ -874,7 +946,10 @@ static void plogChecksumBytes(
 
   assert( nByte>=8 );
   assert( (nByte&0x00000007)==0 );
-  assert( nByte<=65536 );
+  /* wal.c bounds this at a page because its frames are exactly one page.
+  ** A plog frame body is a page plus an operation block plus a range table,
+  ** which is legitimately larger; the running sum does not care how long
+  ** the run is. */
   assert( nByte%4==0 );
 
   if( !nativeCksum ){
@@ -1029,8 +1104,11 @@ static void plogEncodeFrame(
   u32 nFrame,                     /* Total frame length, a multiple of 8 */
   u16 nRange,                     /* Ranges in the body (0 unless PT_RANGES) */
   u8 payloadType,                 /* PLOG_PT_* */
+  u8 nReserve,                    /* Reserved bytes per page, 0 if no LSN */
   u32 iPrev,                      /* Previous frame for this page, or 0 */
   u16 nChain,                     /* Deltas on top of the base */
+  u32 ownCkpt,                    /* This frame's own stamp cycle */
+  u32 pgCksum,                    /* What the page must reconstruct to */
   u32 baseCkpt,                   /* Stamp the db page must carry, or 0 */
   u32 baseFrame,                  /* ... see the frame format above */
   u8 *aBody,                      /* Body to be checksummed, or 0 */
@@ -1040,7 +1118,7 @@ static void plogEncodeFrame(
 ){
   int nativeCksum;                /* True for native byte-order checksums */
   u32 *aCksum = pWal->hdr.aFrameCksum;
-  assert( PLOG_FRAME_HDRSIZE==48 );
+  assert( PLOG_FRAME_HDRSIZE==56 );
   assert( nFrame>=PLOG_FRAME_HDRSIZE && (nFrame & 7)==0 );
   assert( (nBody & 7)==0 && (nPad & 7)==0 );
   assert( (u32)(PLOG_FRAME_HDRSIZE+nBody+nPad)==nFrame );
@@ -1050,7 +1128,7 @@ static void plogEncodeFrame(
   aFrame[28] = (u8)(nRange & 0xff);
   aFrame[29] = (u8)(nRange >> 8);
   aFrame[30] = payloadType;
-  aFrame[31] = 0;
+  aFrame[31] = nReserve;
   sqlite3Put4byte(&aFrame[32], iPrev);
   aFrame[36] = (u8)(nChain & 0xff);
   aFrame[37] = (u8)(nChain >> 8);
@@ -1058,11 +1136,13 @@ static void plogEncodeFrame(
   aFrame[39] = 0;
   sqlite3Put4byte(&aFrame[40], baseCkpt);
   sqlite3Put4byte(&aFrame[44], baseFrame);
+  sqlite3Put4byte(&aFrame[48], ownCkpt);
+  sqlite3Put4byte(&aFrame[52], pgCksum);
   memcpy(&aFrame[8], pWal->hdr.aSalt, 8);
 
   nativeCksum = (pWal->hdr.bigEndCksum==SQLITE_BIGENDIAN);
   plogChecksumBytes(nativeCksum, aFrame, 8, aCksum, aCksum);
-  plogChecksumBytes(nativeCksum, &aFrame[24], 24, aCksum, aCksum);
+  plogChecksumBytes(nativeCksum, &aFrame[24], 32, aCksum, aCksum);
   if( nBody>0 ){
     plogChecksumBytes(nativeCksum, aBody, nBody, aCksum, aCksum);
   }
@@ -1104,7 +1184,7 @@ static int plogDecodeFrame(
   u32 *aCksum = pWal->hdr.aFrameCksum;
   u32 pgno;                       /* Page number of the frame */
   u32 nFrame;                     /* Declared length of the frame */
-  assert( PLOG_FRAME_HDRSIZE==48 );
+  assert( PLOG_FRAME_HDRSIZE==56 );
 
   /* A frame is only valid if it declares a sane length: the walk through the
   ** log depends on it, so a bad one has to stop recovery here. */
@@ -1134,7 +1214,7 @@ static int plogDecodeFrame(
   */
   nativeCksum = (pWal->hdr.bigEndCksum==SQLITE_BIGENDIAN);
   plogChecksumBytes(nativeCksum, aFrame, 8, aCksum, aCksum);
-  plogChecksumBytes(nativeCksum, &aFrame[24], 24, aCksum, aCksum);
+  plogChecksumBytes(nativeCksum, &aFrame[24], 32, aCksum, aCksum);
   if( nData>0 ){
     plogChecksumBytes(nativeCksum, aData, nData, aCksum, aCksum);
   }
@@ -1553,6 +1633,7 @@ static int plogIndexRecover(Wal *pWal){
     pWal->hdr.bigEndCksum = (u8)(magic&0x00000001);
     pWal->szPage = szPage;
     pWal->nCkpt = sqlite3Get4byte(&aBuf[12]);
+    if( pWal->iStampGen<pWal->nCkpt ) pWal->iStampGen = pWal->nCkpt;
     memcpy(&pWal->hdr.aSalt, &aBuf[16], 8);
 
     /* Verify that the WAL header checksum is correct */
@@ -1584,7 +1665,13 @@ static int plogIndexRecover(Wal *pWal){
       goto recovery_error;
     }
     aData = &aFrame[PLOG_FRAME_HDRSIZE];
-    aPrivate = (u32*)&aData[szPage];
+    /* After the whole frame area, not after one page.  A frame's body is a
+    ** page plus whatever padding carried it to a sector boundary, and the
+    ** indexing pass below reads nFrameLen-PLOG_FRAME_HDRSIZE bytes into
+    ** aData - so placing the private hash page a page in let a padded frame
+    ** overwrite the index being rebuilt, and the reader then found a stale
+    ** frame for some pages. */
+    aPrivate = (u32*)&aFrame[szFrame];
 
     /* Learn where every frame starts.  Lengths are carried by the frames, so
     ** this has to be a walk rather than a division; checksums are checked in
@@ -2268,6 +2355,7 @@ static void plogRestartHdr(Wal *pWal, u32 salt1){
   int i;                          /* Loop counter */
   u32 *aSalt = pWal->hdr.aSalt;   /* Big-endian salt values */
   pWal->nCkpt++;
+  pWal->iStampGen++;            /* frame numbers start over here */
   pWal->hdr.mxFrame = 0;
   /* the recorded offsets describe bytes that are about to be reused */
   plogFrameForget(pWal, 0);
@@ -2426,7 +2514,8 @@ static int plogCheckpoint(
         }
         /* The frame may hold only the bytes that changed, so the page has to
         ** be put back together rather than read out. */
-        rc = plogReadPageContent(pWal, iFrame, szPage, zBuf);
+        /* Frames at or below nBackfill are in the database file already. */
+        rc = plogReadPageContent(pWal, iFrame, szPage, zBuf, nBackfill+1);
         if( rc!=SQLITE_OK ) break;
         iOffset = (iDbpage-1)*(i64)szPage;
         testcase( IS_BIG_INT(iOffset) );
@@ -3358,7 +3447,7 @@ static int plogSnapshotRecover(
       iDbOff = (i64)(pgno-1) * szPage;
 
       if( iDbOff+szPage<=szDb ){
-        rc = plogReadPageContent(pWal, i, szPage, pBuf1);
+        rc = plogReadPageContent(pWal, i, szPage, pBuf1, pWal->minFrame);
 
         if( rc==SQLITE_OK ){
           rc = sqlite3OsRead(pWal->pDbFd, pBuf2, szPage, iDbOff);
@@ -3711,7 +3800,9 @@ int plogWalFindFrame(
 ** read straight into their place in the page, so no buffer the size of a
 ** page is needed.
 */
-static int plogApplyRanges(Wal *pWal, u32 iFrame, u16 nRange, int szPage, u8 *pOut){
+static int plogApplyRanges(
+  Wal *pWal, u32 iFrame, u16 nRange, int szPage, u8 *pOut, int iSkip
+){
   u8 aTbl[4*PLOG_MAXRANGE];
   i64 iOff = plogFrameOffset(pWal, iFrame);
   i64 iData;
@@ -3720,7 +3811,7 @@ static int plogApplyRanges(Wal *pWal, u32 iFrame, u16 nRange, int szPage, u8 *pO
   if( iOff<0 ) return SQLITE_IOERR_READ;
   if( nRange>PLOG_MAXRANGE ) return SQLITE_CORRUPT_BKPT;
   if( nRange==0 ) return SQLITE_OK;
-  iOff += PLOG_FRAME_HDRSIZE;
+  iOff += PLOG_FRAME_HDRSIZE + iSkip;
   rc = sqlite3OsRead(pWal->pWalFd, aTbl, 4*nRange, iOff);
   if( rc!=SQLITE_OK ) return rc;
   iData = iOff + 4*nRange;
@@ -3736,6 +3827,64 @@ static int plogApplyRanges(Wal *pWal, u32 iFrame, u16 nRange, int szPage, u8 *pO
 }
 
 /*
+** Apply the operation records at the front of a PLOG_PT_OPS frame to pOut,
+** and report how many body bytes they took up so the caller knows where the
+** range table starts.
+**
+** Each record goes back to btree.c, which re-runs the page routine that
+** wrote it.  Unlike a range, that is not idempotent - running DROP_CELL
+** twice drops two cells - so the caller must have established that pOut has
+** not already seen this frame.  plogReadPageContent() does that with the
+** page LSN before it gets here.
+*/
+static int plogApplyOps(
+  Wal *pWal, u32 iFrame, int szPage, int nReserve, Pgno pgno, u8 *pOut,
+  int *pnSkip
+){
+  u8 aLen[2];
+  u8 *aRec = 0;
+  i64 iOff = plogFrameOffset(pWal, iFrame);
+  i64 iAt;
+  int nOp, i, rc;
+
+  *pnSkip = 0;
+  if( iOff<0 ) return SQLITE_IOERR_READ;
+  iAt = iOff + PLOG_FRAME_HDRSIZE;
+  rc = sqlite3OsRead(pWal->pWalFd, aLen, 2, iAt);
+  if( rc!=SQLITE_OK ) return rc;
+  nOp = aLen[0] | (aLen[1]<<8);
+  iAt += 2;
+
+  aRec = sqlite3_malloc(szPage);
+  if( aRec==0 ) return SQLITE_NOMEM_BKPT;
+  for(i=0; i<nOp; i++){
+    int nRec;
+    rc = sqlite3OsRead(pWal->pWalFd, aLen, 2, iAt);
+    if( rc!=SQLITE_OK ) goto ops_out;
+    nRec = aLen[0] | (aLen[1]<<8);
+    iAt += 2;
+    if( nRec<=0 || nRec>szPage ){ rc = SQLITE_CORRUPT_BKPT; goto ops_out; }
+    rc = sqlite3OsRead(pWal->pWalFd, aRec, nRec, iAt);
+    if( rc!=SQLITE_OK ) goto ops_out;
+    iAt += nRec;
+    if( (iAt - iOff) & 1 ) iAt++;          /* records are kept even-aligned */
+    rc = sqlite3BtreeRedoPageOp(pOut, szPage, nReserve, pgno, aRec, nRec);
+#ifdef LIBSQL_PLOG_VERIFY
+    if( rc!=SQLITE_OK ){
+      fprintf(stderr, "plog replay: page=%u frame=%u op %d/%d code=%d rc=%d\n",
+              (unsigned)pgno, iFrame, i, nOp, aRec[0], rc);
+    }
+#endif
+    if( rc!=SQLITE_OK ) goto ops_out;
+  }
+  *pnSkip = (int)(iAt - (iOff + PLOG_FRAME_HDRSIZE));
+
+ops_out:
+  sqlite3_free(aRec);
+  return rc;
+}
+
+/*
 ** Put the content of the page that frame iRead describes into pOut.
 **
 ** A whole-page frame is read straight out.  A delta frame is applied on top
@@ -3743,15 +3892,24 @@ static int plogApplyRanges(Wal *pWal, u32 iFrame, u16 nRange, int szPage, u8 *pO
 ** the database file otherwise; see the frame format comment for why the
 ** database file is allowed to serve as the base.
 */
-static int plogReadPageContent(Wal *pWal, u32 iRead, int szPage, u8 *pOut){
+static int plogReadPageContent(
+  Wal *pWal, u32 iRead, int szPage, u8 *pOut, u32 iFloor
+){
   u32 aChain[PLOG_MAXCHAIN+2];  /* iRead first, oldest last */
   u16 aRange[PLOG_MAXCHAIN+2];
+  u32 aBaseC[PLOG_MAXCHAIN+2];  /* the stamp each frame expected the page */
+  u32 aBaseF[PLOG_MAXCHAIN+2];  /* ... to carry before it wrote */
+  u64 aLsn[PLOG_MAXCHAIN+2];    /* the page LSN each frame leaves behind */
   int n = 0;
   u32 i = iRead;
   u32 pgno = 0;
   u8 pt = PLOG_PT_FULL;
+  u8 aType[PLOG_MAXCHAIN+2];
   u32 baseCkpt = 0;             /* The stamp the chain's root expects the */
   u32 baseFrame = 0;            /* ... database page to be carrying */
+  int nReserve = 0;             /* Reserved bytes the writer worked with */
+  int bTruncated = 0;           /* Chain stopped at the backfill boundary */
+  u32 pgCksum = 0;              /* What frame iRead says the page must be */
   int rc;
 
   while( i>0 ){
@@ -3760,18 +3918,34 @@ static int plogReadPageContent(Wal *pWal, u32 iRead, int szPage, u8 *pOut){
     if( iOff<0 ) return SQLITE_IOERR_READ;
     rc = sqlite3OsRead(pWal->pWalFd, aHdr, sizeof(aHdr), iOff);
     if( rc!=SQLITE_OK ) return rc;
-    if( n==0 ) pgno = sqlite3Get4byte(&aHdr[0]);
+    if( n==0 ){
+      pgno = sqlite3Get4byte(&aHdr[0]);
+      pgCksum = sqlite3Get4byte(&aHdr[52]);
+    }
     if( n>PLOG_MAXCHAIN+1 ) return SQLITE_CORRUPT_BKPT;
     aChain[n] = i;
     aRange[n] = (u16)(aHdr[28] | (aHdr[29]<<8));
+    aType[n] = aHdr[30];
+    nReserve = aHdr[31];
     pt = aHdr[30];
     /* The walk runs newest to oldest, so after the loop these hold the
     ** oldest frame's claim - the one whose base is the database page. */
     baseCkpt = sqlite3Get4byte(&aHdr[40]);
     baseFrame = sqlite3Get4byte(&aHdr[44]);
+    aBaseC[n] = baseCkpt;
+    aBaseF[n] = baseFrame;
+    aLsn[n] = plogLsn(sqlite3Get4byte(&aHdr[48]), i);
     n++;
     if( pt==PLOG_PT_FULL ) break;
     i = sqlite3Get4byte(&aHdr[32]);
+    /* A frame below iFloor has already been copied into the database file,
+    ** so the file is the base and walking past it would apply that frame a
+    ** second time.  Ranges tolerated that - writing the same bytes twice
+    ** lands on the same values - but an operation would run twice. */
+    if( i>0 && i<iFloor ){
+      i = 0;
+      bTruncated = 1;
+    }
   }
   if( n==0 ) return SQLITE_CORRUPT_BKPT;
 
@@ -3793,19 +3967,80 @@ static int plogReadPageContent(Wal *pWal, u32 iRead, int szPage, u8 *pOut){
     ** means some other writer moved the page on underneath this chain, and
     ** applying the deltas would silently produce a page that never existed.
     ** A zero claim is a frame written without page LSNs - nothing to check. */
-    if( (baseCkpt|baseFrame)!=0 && szPage>PLOG_LSN_SZ ){
-      u8 *aLsn = pOut + szPage - PLOG_LSN_SZ;
-      if( sqlite3Get4byte(&aLsn[0])!=baseCkpt
-       || sqlite3Get4byte(&aLsn[4])!=baseFrame
+    if( bTruncated==0 && (baseCkpt|baseFrame)!=0 && szPage>PLOG_LSN_SZ ){
+      u8 *aLsn32 = pOut + szPage - PLOG_LSN_SZ;
+      if( sqlite3Get4byte(&aLsn32[0])!=baseCkpt
+       || sqlite3Get4byte(&aLsn32[4])!=baseFrame
       ){
-        return SQLITE_CORRUPT_BKPT;
+        /* The file is not the version this chain was built on.  One benign
+        ** reason: a checkpoint had already copied part of this chain into
+        ** the file when the process died.  How far it got lived in
+        ** nBackfill, in shared memory, so recovery lost it and iFloor could
+        ** not stop the walk - plain WAL does not care, because re-copying a
+        ** whole page lands on the same bytes, but re-applying a delta does
+        ** not.
+        **
+        ** This is ARIES' redo test, which needs no count: a frame whose page
+        ** LSN the file already carries is a frame the file already has, so
+        ** it and everything older comes off the chain.  Durable, because the
+        ** LSN is in the page.  Only the stamp mismatch above gets here, so a
+        ** clean read never pays for it. */
+        u64 dbLsn = plogLsn(sqlite3Get4byte(&aLsn32[0]),
+                            sqlite3Get4byte(&aLsn32[4]));
+        while( n>0 && dbLsn>=aLsn[n-1] ){
+          n--;
+          plogReadStat.nBackfilled++;
+        }
+        if( n>0 ){
+          /* Still a chain to apply, and the file is now its base. */
+          baseCkpt = aBaseC[n-1];
+          baseFrame = aBaseF[n-1];
+        }
+        if( n>0
+         && (sqlite3Get4byte(&aLsn32[0])!=baseCkpt
+          || sqlite3Get4byte(&aLsn32[4])!=baseFrame)
+        ){
+#ifdef LIBSQL_PLOG_VERIFY
+          fprintf(stderr,
+            "plog base: page=%u chain root frame=%u wants {%u,%u} but the "
+            "database page carries {%u,%u}\n",
+            (unsigned)pgno, aChain[n-1], baseCkpt, baseFrame,
+            sqlite3Get4byte(&aLsn32[0]), sqlite3Get4byte(&aLsn32[4]));
+#endif
+          return SQLITE_CORRUPT_BKPT;
+        }
       }
     }
   }
 
+  /* Oldest first.  Within a frame the operations go before the ranges: the
+  ** ranges carry the page's bytes as they stood when the frame was built,
+  ** so overwriting with them last always lands on the right values. */
   while( --n >= 0 ){
-    rc = plogApplyRanges(pWal, aChain[n], aRange[n], szPage, pOut);
+    int iSkip = 0;
+    if( aType[n]==PLOG_PT_OPS ){
+      rc = plogApplyOps(pWal, aChain[n], szPage, nReserve, pgno, pOut, &iSkip);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+    rc = plogApplyRanges(pWal, aChain[n], aRange[n], szPage, pOut, iSkip);
     if( rc!=SQLITE_OK ) return rc;
+  }
+
+  /* The frame said what the page had to come out as.  If it did not, a
+  ** record was applied to the wrong version or applied twice, and the page
+  ** now looks structurally fine while holding the wrong rows - the one
+  ** failure mode operation logging has that byte ranges do not.  Refuse it
+  ** rather than hand it back. */
+  if( plogPageCksum(pOut, szPage)!=pgCksum ){
+#ifdef LIBSQL_PLOG_VERIFY
+    fprintf(stderr,
+      "plog page checksum: page=%u frame=%u chain=%d type=%d truncated=%d "
+      "iFloor=%u got=%08x want=%08x\n",
+      (unsigned)pgno, iRead, n, pt, bTruncated, iFloor,
+      plogPageCksum(pOut, szPage), pgCksum);
+    abort();
+#endif
+    return SQLITE_CORRUPT_BKPT;
   }
   return SQLITE_OK;
 }
@@ -3822,7 +4057,7 @@ static int plogWalReadFrame(
   testcase( sz<=32768 );
   testcase( sz>=65536 );
   if( nOut<sz ) return SQLITE_CORRUPT_BKPT;
-  return plogReadPageContent(pWal, iRead, sz, pOut);
+  return plogReadPageContent(pWal, iRead, sz, pOut, pWal->minFrame);
 }
 
 /*
@@ -4030,6 +4265,10 @@ static int plogWalSavepointUndo(Wal *pWal, u32 *aWalData){
   }
 
   if( aWalData[0]<pWal->hdr.mxFrame ){
+    /* Frames from here on reuse numbers that have already been handed out,
+    ** so the page LSN has to move to a new generation or a stamp left on a
+    ** page by the rolled-back frames would look like one of the new ones. */
+    pWal->iStampGen++;
     pWal->hdr.mxFrame = aWalData[0];
     plogFrameForget(pWal, aWalData[0]+1);
     pWal->hdr.aFrameCksum[0] = aWalData[1];
@@ -4163,8 +4402,11 @@ static int plogWriteOneFrame(
   u32 nFrame,                 /* Footprint of the frame, a multiple of 8 */
   u16 nRange,                 /* Ranges in the body (PLOG_PT_RANGES only) */
   u8 payloadType,             /* PLOG_PT_* */
+  u8 nReserve,                /* Reserved bytes per page, 0 if no page LSN */
   u32 iPrev,                  /* Previous frame for this page, or 0 */
   u16 nChain,                 /* Deltas on top of the base */
+  u32 ownCkpt,                /* This frame's own stamp cycle */
+  u32 pgCksum,                /* What the page must reconstruct to */
   u32 baseCkpt,               /* Stamp the db page must carry, or 0 */
   u32 baseFrame,              /* ... see the frame format comment */
   u8 *aBody,                  /* Body bytes */
@@ -4175,8 +4417,8 @@ static int plogWriteOneFrame(
   u8 aFrame[PLOG_FRAME_HDRSIZE];   /* Buffer to assemble frame-header in */
 
   plogEncodeFrame(p->pWal, pgno, nTruncate, nFrame, nRange, payloadType,
-                  iPrev, nChain, baseCkpt, baseFrame, aBody, nBody, nPad,
-                  aFrame);
+                  nReserve, iPrev, nChain, ownCkpt, pgCksum,
+                  baseCkpt, baseFrame, aBody, nBody, nPad, aFrame);
   rc = plogWriteToLog(p, aFrame, sizeof(aFrame), iOffset);
   if( rc ) return rc;
   if( nBody>0 ){
@@ -4226,6 +4468,7 @@ static int plogFrames(
   PlogWriter w;                    /* The writer */
   WalIndexHdr *pLive;             /* Pointer to shared header */
   int walRestarted;               /* Whether the wal was restarted */
+  u32 nDbFilePage;                /* Pages the database file actually holds */
 
   assert( pList );
   assert( pWal->writeLock );
@@ -4324,10 +4567,30 @@ static int plogFrames(
   }
   if( isCommit ) plogWriteStat.nCommit++;
 
-  /* Scratch for assembling a delta body: the range table, plus at worst
-  ** every byte of the page, plus room to round the length up to 8. */
+  /* How far the database file actually reaches.  hdr.nPage counts pages the
+  ** log knows about, which runs ahead of the file whenever frames are not
+  ** yet backfilled, so it cannot say whether a page has a base there. */
+  {
+    i64 szDb = 0;
+    rc = sqlite3OsFileSize(pWal->pDbFd, &szDb);
+    if( rc!=SQLITE_OK ) return rc;
+    nDbFilePage = szPage>0 ? (u32)(szDb/szPage) : 0;
+  }
+
+  /* Frame numbers are handed out from pWal->hdr.mxFrame, and several paths
+  ** move that backwards - a rollback restoring the shared header, a
+  ** savepoint undo, a log restart.  Numbers are then reused, so a page still
+  ** carrying a stamp from the frames that went away would be mistaken for
+  ** one of the new ones.  Rather than catch each path, notice here that the
+  ** counter has gone back and move the stamp to a new generation. */
+  if( iFrame<pWal->iFrameHigh ) pWal->iStampGen++;
+  pWal->iFrameHigh = iFrame;
+
+  /* Scratch for assembling a delta body: the operation records, which the
+  ** pager caps at a page's worth, then the range table and at worst every
+  ** byte of the page, then room to round the length up to 8. */
   if( pWal->aPlogBody==0 ){
-    pWal->aPlogBody = sqlite3_malloc(4*PLOG_MAXRANGE + szPage + 8);
+    pWal->aPlogBody = sqlite3_malloc(2*szPage + 4*PLOG_MAXRANGE + 512);
     if( pWal->aPlogBody==0 ) return SQLITE_NOMEM_BKPT;
   }
 
@@ -4350,11 +4613,11 @@ static int plogFrames(
     ** range, so writing into it here is what carries the new stamp into the
     ** frame and, at checkpoint, into the database file.  The slot lives in
     ** the page's reserved bytes, which the btree layer never touches. */
-    if( p->plogLsn && szPage>PLOG_LSN_SZ ){
+    if( p->plogReserve>=PLOG_LSN_SZ && szPage>PLOG_LSN_SZ ){
       u8 *aLsn = (u8*)p->pData + szPage - PLOG_LSN_SZ;
       baseCkpt = sqlite3Get4byte(&aLsn[0]);
       baseFrame = sqlite3Get4byte(&aLsn[4]);
-      sqlite3Put4byte(&aLsn[0], pWal->nCkpt);
+      sqlite3Put4byte(&aLsn[0], pWal->iStampGen);
       sqlite3Put4byte(&aLsn[4], iThisFrame);
     }
 
@@ -4364,7 +4627,10 @@ static int plogFrames(
     ** gets the full page - see pager.c.  Every page on this list went through
     ** sqlite3PagerWrite() in the transaction being committed, so its ranges
     ** cannot be left over from an earlier one. */
-    if( p->plogWhole==0 && p->plogNRange>0 && p->plogNRange<=PLOG_MAXRANGE ){
+    if( p->plogWhole==0
+     && (p->plogNRange>0 || p->plogNOp>0)
+     && p->plogNRange<=PLOG_MAXRANGE
+    ){
       u16 nChainPrev = 0;
       u8 ptPrev = PLOG_PT_FULL;
       plogWalFindFrame(pWal, p->pgno, &iPrev);
@@ -4378,15 +4644,78 @@ static int plogFrames(
         nChainPrev = (u16)(aHdr[36] | (aHdr[37]<<8));
         plogWriteStat.nRepeat++;
       }
+      /* A delta is read back by attaching it to whatever the chain names:
+      ** frame iPrev, or the database file when there is none.  So the page
+      ** in hand has to be exactly that version, and its stamp says which
+      ** version it is.  The two part company when frames are thrown away -
+      ** a rollback, a savepoint undo, a log restart - and the cached page
+      ** keeps changes that neither the log nor the file received.  No delta
+      ** can bridge that, so the page goes whole. */
+      if( p->plogReserve>=PLOG_LSN_SZ && szPage>PLOG_LSN_SZ ){
+        u32 wantCkpt = 0, wantFrame = 0;
+        if( iPrev>0 ){
+          wantCkpt = baseCkpt;        /* only the frame number is checked */
+          wantFrame = iPrev;
+        }else{
+          u8 aDb[PLOG_LSN_SZ];
+          int rcLsn = sqlite3OsRead(pWal->pDbFd, aDb, PLOG_LSN_SZ,
+                        (i64)(p->pgno-1)*szPage + szPage - PLOG_LSN_SZ);
+          if( rcLsn==SQLITE_OK ){
+            wantCkpt = sqlite3Get4byte(&aDb[0]);
+            wantFrame = sqlite3Get4byte(&aDb[4]);
+          }else if( rcLsn==SQLITE_IOERR_SHORT_READ ){
+            plogWriteStat.nUnrooted++;
+            goto plog_whole_page;   /* the file does not reach this page */
+          }else{
+            return rcLsn;
+          }
+        }
+        if( wantCkpt!=baseCkpt || wantFrame!=baseFrame ){
+          plogWriteStat.nUnrooted++;
+          goto plog_whole_page;
+        }
+      }
       nChain = (u16)((iPrev>0 && ptPrev!=PLOG_PT_FULL) ? nChainPrev+1 : 1);
-      if( nChain<=PLOG_MAXCHAIN ) pt = PLOG_PT_RANGES;
+      if( nChain<=PLOG_MAXCHAIN
+       && (iPrev>0 || p->pgno<=nDbFilePage)
+      ){
+        /* A page past the end of the database file, with no frame of its
+        ** own yet, has nothing to be a delta against: the file reads as
+        ** zeroes there, which is not what the writer was looking at.  Such
+        ** a page goes whole once, and later frames chain onto it. */
+        pt = p->plogNOp>0 ? PLOG_PT_OPS : PLOG_PT_RANGES;
+      }
     }
+plog_whole_page:
 
-    if( pt==PLOG_PT_RANGES ){
-      /* body: the range table, then the bytes of each range in turn */
+    if( pt==PLOG_PT_OPS || pt==PLOG_PT_RANGES ){
+      /* body: the operation records if any, then the range table, then the
+      ** bytes of each range in turn */
       int i, n = 0;
       nRange = p->plogNRange;
       aBody = pWal->aPlogBody;
+      if( pt==PLOG_PT_OPS ){
+        u32 iOp = p->plogOpFirst;
+        int nOpSeen = 0;
+        aBody[n++] = (u8)(p->plogNOp & 0xff);
+        aBody[n++] = (u8)(p->plogNOp >> 8);
+        while( iOp ){
+          int nRec = 0;
+          u32 iNext = 0;
+          const u8 *aRec = sqlite3PagerOpRecord(p, iOp, &nRec, &iNext);
+          if( aRec==0 || nRec<=0 ) return SQLITE_CORRUPT_BKPT;
+          aBody[n++] = (u8)(nRec & 0xff);
+          aBody[n++] = (u8)(nRec >> 8);
+          memcpy(&aBody[n], aRec, nRec);
+          n += nRec;
+          if( n & 1 ) aBody[n++] = 0;
+          nOpSeen++;
+          iOp = iNext;
+        }
+        if( nOpSeen!=p->plogNOp ) return SQLITE_CORRUPT_BKPT;
+        plogWriteStat.nOpFrame++;
+        plogWriteStat.nOpRec += nOpSeen;
+      }
       for(i=0; i<nRange; i++){
         u16 off = p->plogRange[2*i];
         u16 len = p->plogRange[2*i+1];
@@ -4428,8 +4757,11 @@ static int plogFrames(
 
     iFrame++;
     assert( iFrame==iThisFrame );
+    pWal->iFrameHigh = iFrame;
     rc = plogWriteOneFrame(&w, p->pgno, nDbSize, iOffset, nFrame, nRange, pt,
-                           iPrev, nChain, baseCkpt, baseFrame, aBody, nBody);
+                           p->plogReserve, iPrev, nChain, pWal->iStampGen,
+                           plogPageCksum((u8*)p->pData, szPage),
+                           baseCkpt, baseFrame, aBody, nBody);
     if( rc ) return rc;
     plogWriteStat.nFrame++;
     plogWriteStat.nByte += nFrame;
@@ -4438,6 +4770,65 @@ static int plogFrames(
     rc = plogFrameRecord(pWal, iFrame+1, iOffset);
     if( rc ) return rc;
     p->flags |= PGHDR_WAL_APPEND;
+#ifdef LIBSQL_PLOG_VERIFY
+    /* Read the frame back the way a checkpoint would and insist it rebuilds
+    ** the page.  This is the claim the whole scheme rests on, and it covers
+    ** what the per-operation check in btree.c cannot: the chain back to the
+    ** database file, and the base the oldest frame assumes. */
+    {
+      u8 *aChk = sqlite3_malloc(szPage);
+      if( aChk ){
+        int rcChk = plogReadPageContent(pWal, iFrame, szPage, aChk,
+                                        pWal->minFrame);
+        if( rcChk!=SQLITE_OK || memcmp(aChk, p->pData, szPage)!=0 ){
+          int i, iFirst = -1;
+          for(i=0; i<szPage && iFirst<0; i++){
+            if( aChk[i]!=((u8*)p->pData)[i] ) iFirst = i;
+          }
+          fprintf(stderr,
+            "plog frame mismatch: page=%u frame=%u type=%d rc=%d "
+            "first differing byte=%d (nOp=%u nRange=%u iPrev=%u)\n",
+            p->pgno, iFrame, pt, rcChk, iFirst,
+            p->plogNOp, p->plogNRange, iPrev);
+          /* What explains a mismatch here is the chain: which frames the
+          ** reader walks, where the walk stops, and whether the version it
+          ** lands on is the one this delta was computed against.  None of
+          ** that can be recovered after the fact, so it is printed. */
+          {
+            u8 aDb[PLOG_LSN_SZ];
+            u8 *aMem = (u8*)p->pData + szPage - PLOG_LSN_SZ;
+            int rcD = sqlite3OsRead(pWal->pDbFd, aDb, PLOG_LSN_SZ,
+                        (i64)(p->pgno-1)*szPage + szPage - PLOG_LSN_SZ);
+            u32 j = iFrame;
+            int d = 0;
+            fprintf(stderr,
+              "   stamp: memory={%u,%u} db={%u,%u} rc=%d  gen=%u mx=%u "
+              "minFrame=%u nBackfill=%u\n",
+              sqlite3Get4byte(&aMem[0]), sqlite3Get4byte(&aMem[4]),
+              rcD==SQLITE_OK ? sqlite3Get4byte(&aDb[0]) : 0,
+              rcD==SQLITE_OK ? sqlite3Get4byte(&aDb[4]) : 0, rcD,
+              pWal->iStampGen, pWal->hdr.mxFrame,
+              pWal->minFrame, plogCkptInfo(pWal)->nBackfill);
+            fprintf(stderr, "   chain:");
+            while( j>0 && d<24 ){
+              u8 h[PLOG_FRAME_HDRSIZE];
+              i64 o = plogFrameOffset(pWal, j);
+              if( o<0 || sqlite3OsRead(pWal->pWalFd, h, sizeof(h), o) ) break;
+              fprintf(stderr, " %u(t%d,base={%u,%u})", j, h[30],
+                      sqlite3Get4byte(&h[40]), sqlite3Get4byte(&h[44]));
+              if( h[30]==PLOG_PT_FULL ) break;
+              j = sqlite3Get4byte(&h[32]);
+              d++;
+            }
+            fprintf(stderr, "\n");
+          }
+          abort();
+        }
+        sqlite3_free(aChk);
+      }
+    }
+#endif
+    sqlite3PagerFrameWritten(p);
   }
 
   /* If this is the end of a transaction, then we might need to pad
@@ -4975,7 +5366,7 @@ static int plogWalOpen(
   assert( 32768 ==  PLOGINDEX_PGSZ        );
   assert(     8 ==  SQLITE_SHM_NLOCK     );
   assert(     5 ==  PLOG_NREADER          );
-  assert(    48 ==  PLOG_FRAME_HDRSIZE    );
+  assert(    56 ==  PLOG_FRAME_HDRSIZE    );
   assert(    32 ==  PLOG_HDRSIZE          );
   assert(   120 ==  PLOGINDEX_LOCK_OFFSET + PLOG_WRITE_LOCK   );
   assert(   121 ==  PLOGINDEX_LOCK_OFFSET + PLOG_CKPT_LOCK    );

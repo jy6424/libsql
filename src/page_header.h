@@ -32,12 +32,25 @@ struct libsql_pghdr {
   unsigned int plogGen;          /* Transaction these ranges describe */
   unsigned char plogWhole;       /* Log the whole page, ignore the ranges */
   unsigned char plogNRange;      /* Pairs in plogRange */
-  /* Set by the pager when the last 8 bytes of this page are reserved bytes
-  ** that the log may stamp with a page LSN, and are already declared as a
-  ** range.  The pager owns the knowledge of how many bytes are reserved; the
-  ** log only needs to be told that the slot is there.  See plogFrames(). */
-  unsigned char plogLsn;         /* Stamp a page LSN into the reserved bytes */
+  /* Reserved bytes at the end of this page, as the pager knows them, or 0
+  ** when the log is not keeping a page LSN.  Non-zero says two things: the
+  ** last 8 of those bytes are the log's to stamp and are already declared as
+  ** a range, and replay must treat the page as having this much reserved so
+  ** the btree routines see the same usable size the writer did. */
+  unsigned char plogReserve;
+  unsigned short plogNOp;        /* Operation records held for this page */
   unsigned short plogRange[2*8]; /* {offset, length} pairs */
+  /* Head and tail of this page's operation records, as offsets into the
+  ** pager's arena - see pagerOpAppend() in pager.c.  Offsets rather than
+  ** pointers because the arena is reallocated as it grows, and zero means
+  ** "none" because the arena never puts a record at offset zero.  Like the
+  ** ranges above, meaningless unless plogGen is the current generation. */
+  unsigned int plogOpFirst;
+  unsigned int plogOpLast;
+  unsigned int plogOpBytes;      /* Payload bytes in them, capped at a page */
+  unsigned int plogPreImg;       /* Verify builds: the page before the
+                                 ** transaction touched it, as an offset into
+                                 ** the pager's pre-image arena, or 0 */
 
   /**********************************************************************
   ** Elements above, except pCache, are public.  All that follow are 

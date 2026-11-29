@@ -422,5 +422,38 @@ void sqlite3BtreeClearCache(Btree*);
 # define sqlite3SchemaMutexHeld(X,Y,Z) 1
 #endif
 
+/*
+** Physiological log record types.  A record names the page routine that ran
+** and carries its arguments; replaying it runs that routine again against a
+** raw page image.  See the "Physiological log replay" section of btree.c.
+**
+** Every record begins with a one byte opcode followed by one unused byte,
+** so the arguments that follow stay 2-byte aligned.
+*/
+#define BTREE_OP_DROP_CELL   1    /* u16 idx, u16 sz */
+#define BTREE_OP_ZERO_PAGE   2    /* u16 flags */
+#define BTREE_OP_DEFRAG      3    /* i16 nMaxFrag, signed: balance passes -1 */
+#define BTREE_OP_INSERT_CELL 4    /* u16 i, u16 sz, u8 fast, u8, u32 iChild,
+                                  ** u16 nFree, then sz bytes of cell as it
+                                  ** landed.  nFree travels because
+                                  ** allocateSpace() derives its defragment
+                                  ** threshold from it, and the writer's
+                                  ** running value is not always what the
+                                  ** page bytes alone would say. */
+#define BTREE_OP_WRITE4      6    /* u16 off, u32 value.  A four byte page
+                                  ** pointer written straight into the page.
+                                  ** An operation rather than a declared
+                                  ** range because it lands between other
+                                  ** operations, and ranges carry the page's
+                                  ** final bytes and so can only be applied
+                                  ** after all of them. */
+#define BTREE_OP_REBUILD     5    /* u16 nCell, then per cell u16 sz + bytes.
+                                  ** A split or rebalance moves cells between
+                                  ** sibling pages, and no byte-range account
+                                  ** of that is shorter than the page; the
+                                  ** cells themselves are. */
+
+int sqlite3BtreeRedoPageOp(unsigned char *aData, int szPage, int nReserve,
+                           Pgno pgno, const unsigned char *aRec, int nRec);
 
 #endif /* SQLITE_BTREE_H */

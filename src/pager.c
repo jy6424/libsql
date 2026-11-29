@@ -428,6 +428,10 @@ int sqlite3PagerTrace=1;  /* True to enable tracing */
 ** rollback (see pagerPlaybackSavepoint()).
 */
 typedef struct PagerSavepoint PagerSavepoint;
+#ifdef LIBSQL_PLOG_VERIFY
+#include <dlfcn.h>
+typedef struct PagerDbgCaller PagerDbgCaller;
+#endif
 struct PagerSavepoint {
   i64 iOffset;                 /* Starting offset in main journal */
   i64 iHdrOffset;              /* See above */
@@ -651,14 +655,22 @@ struct PagerSavepoint {
 ** update declares three and they fall in three different pages, so one or two
 ** per page is what the workload produces. */
 #define PAGER_PLOG_MAXRANGE 8
+
+/* Operation records one page may report before it is logged whole instead.
+** A page that is rewritten this many times in one transaction is cheaper
+** to send whole than to describe. */
+#define PAGER_PLOG_MAXOP 32
 #ifndef SQLITE_OMIT_WAL
+static int pagerWriteImpl(PgHdr*);
 static void pagerDeltaWhole(Pager*, PgHdr*);
 static void pagerDeltaRange(Pager*, PgHdr*, int, int);
 static void pagerDeltaClear(Pager*);
+static void pagerPageRestored(Pager*, PgHdr*);
 #else
 # define pagerDeltaWhole(A,B)
 # define pagerDeltaRange(A,B,C,D)
 # define pagerDeltaClear(A)
+# define pagerPageRestored(A,B)
 #endif
 
 struct Pager {
@@ -751,7 +763,40 @@ struct Pager {
                               */
 #endif
   u32 iDeltaGen;              /* Bumped per transaction; see plog.c */
+  u8 *aOpArena;               /* Operation records; see pagerOpAppend() */
+  u32 nOpArena;               /* Bytes of aOpArena in use */
+  u32 nOpAlloc;               /* Bytes allocated */
+#ifdef LIBSQL_PLOG_VERIFY
+  u8 *aPreArena;              /* Page images as the transaction found them */
+  u32 nPreArena;              /* Bytes of aPreArena in use */
+  u32 nPreAlloc;              /* Bytes allocated */
+  /* Who asked each page to be writeable.  A page that reaches the log
+  ** carrying a change nothing declared was modified by one of these
+  ** callers, and the change itself leaves no trace of its author.
+  **
+  ** This lives here rather than in PgHdr on purpose: growing PgHdr changes
+  ** how many pages fit a KB-sized cache, which changes when pages spill,
+  ** which is exactly the schedule the bugs worth finding depend on.  A
+  ** diagnostic must not move the thing it is watching.
+  */
+  PagerDbgCaller *aDbgCaller;
+#endif
 };
+
+#ifdef LIBSQL_PLOG_VERIFY
+/* One slot per page number, keyed by pgno & (PAGER_DBG_NSLOT-1).  A
+** collision just loses the older page's list, which costs nothing: the
+** list is only ever read for a page that has already failed. */
+#define PAGER_DBG_NSLOT 65536
+#define PAGER_DBG_NRA   4
+struct PagerDbgCaller {
+  u32 pgno;                   /* Page this slot describes, 0 when unused */
+  u32 iGen;                   /* iDeltaGen it was filled in */
+  u32 n;                      /* Entries in aRA */
+  void *aRA[PAGER_DBG_NRA];
+  const char *azWhich[PAGER_DBG_NRA];   /* Which entry point it came through */
+};
+#endif
 
 
 /* libSQL extension: pager codec */
@@ -2555,6 +2600,9 @@ static int pager_playback_one_page(
     pData = pPg->pData;
     memcpy(pData, (u8*)aData, pPager->pageSize);
     pPager->xReiniter(pPg);
+    /* The page just became whatever the journal held, which nothing this
+    ** transaction recorded accounts for.  See pagerPageRestored(). */
+    pagerPageRestored(pPager, pPg);
     /* It used to be that sqlite3PcacheMakeClean(pPg) was called here.  But
     ** that call was dangerous and had no detectable benefit since the cache
     ** is normally cleaned by sqlite3PcacheCleanAll() after rollback and so
@@ -3203,6 +3251,7 @@ static int pagerUndoCallback(void *pCtx, Pgno iPg){
       rc = readDbPage(pPg);
       if( rc==SQLITE_OK ){
         pPager->xReiniter(pPg);
+        pagerPageRestored(pPager, pPg);
       }
       sqlite3PagerUnrefNotNull(pPg);
     }
@@ -3258,10 +3307,15 @@ static int pagerRollbackWal(Pager *pPager){
 static int pagerPlogState = 0;        /* 0 unread, 1 on, 2 off */
 static int pagerPlogLsnState = 0;     /* 0 unread, 1 on, 2 off */
 
+static int pagerPlogOpsState = 0;     /* 0 unread, 1 on, 2 off */
+
 static struct PagerPlogStat {
   u64 nPage;                  /* pages that declared anything */
   u64 nWhole;                 /* of those, ones that ended up whole */
   u64 nOverflow;              /* whole because the range table filled up */
+  u64 nOp;                    /* operation records taken */
+  u64 nOpOverflow;            /* whole because the record list filled up */
+  u64 nUncovered;             /* whole because a change went undescribed */
 } pagerPlogStat;
 
 static void pagerPlogReport(void){
@@ -3269,12 +3323,17 @@ static void pagerPlogReport(void){
   if( p->nPage==0 ) return;
   fprintf(stderr,
     "plog-decl: pages=%llu  ranges=%llu  whole=%llu (%.1f%%)  overflow=%llu"
-    "  lsn=%s\n",
+    "  lsn=%s\n"
+    "           ops=%llu  op-overflow=%llu  uncovered=%llu  ops=%s\n",
     (unsigned long long)p->nPage,
     (unsigned long long)(p->nPage - p->nWhole),
     (unsigned long long)p->nWhole, 100.0*p->nWhole/(double)p->nPage,
     (unsigned long long)p->nOverflow,
-    pagerPlogLsnState==1 ? "on" : "off");
+    pagerPlogLsnState==1 ? "on" : "off",
+    (unsigned long long)p->nOp,
+    (unsigned long long)p->nOpOverflow,
+    (unsigned long long)p->nUncovered,
+    pagerPlogOpsState==1 ? "on" : "off");
   fflush(stderr);
 }
 
@@ -3525,6 +3584,55 @@ static int pagerPlogLsnEnabled(void){
 }
 
 /*
+** True when the log should carry operation records rather than the bytes
+** they moved - physiological logging proper.  Operation replay is not
+** idempotent, so this needs the page LSN to decide what has already been
+** applied, and turning it on without LIBSQL_PLOG_LSN would be wrong rather
+** than merely larger.
+*/
+static int pagerPlogOpsEnabled(void){
+  if( pagerPlogOpsState==0 ){
+    const char *z = getenv("LIBSQL_PLOG_OPS");
+    pagerPlogOpsState = (z==0 || z[0]==0 || (z[0]=='0' && z[1]==0)) ? 2 : 1;
+    if( pagerPlogOpsState==1 && !pagerPlogLsnEnabled() ){
+      fprintf(stderr, "LIBSQL_PLOG_OPS needs LIBSQL_PLOG_LSN; ignoring it\n");
+      pagerPlogOpsState = 2;
+    }
+  }
+  return pagerPlogOpsState==1;
+}
+
+/*
+** True when operation records may be used for pPager.
+**
+** Operation replay is not idempotent, so it needs the page LSN to tell an
+** already-applied record from one still to come.  The LSN lives in the
+** database's reserved bytes, and a database that reserves none has nowhere
+** to keep it - asking for operations through the environment says nothing
+** about that.  Without the stamp the descent check in plog.c cannot run and
+** deltas are applied to whatever version happens to be there, which
+** silently corrupts the page.  So the file decides, not the environment.
+*/
+static int pagerPlogOpsOn(Pager *pPager){
+  if( !pagerPlogOpsEnabled() ) return 0;
+  if( pPager->nReserve<PAGER_PLOG_LSN_SZ ){
+    /* Say so once, and only for a real database.  Temporary pagers - the
+    ** ones behind sorters and VACUUM - reserve nothing and are not what the
+    ** setting was asked for, so warning about them is just noise. */
+    static int bSaid = 0;
+    if( !bSaid && !pPager->tempFile && !pPager->memDb ){
+      bSaid = 1;
+      fprintf(stderr, "LIBSQL_PLOG_OPS needs %d reserved bytes per page for "
+                      "the page LSN; this database reserves %d, so operation "
+                      "records are off\n",
+              PAGER_PLOG_LSN_SZ, pPager->nReserve);
+    }
+    return 0;
+  }
+  return 1;
+}
+
+/*
 ** Start pPg's range list for this transaction if it has not been touched yet.
 ** The generation stamp is what distinguishes that from a list left over from
 ** an earlier transaction, which must not be added to.
@@ -3534,8 +3642,508 @@ static void pagerDeltaOpen(Pager *pPager, PgHdr *pPg){
     pPg->plogGen = pPager->iDeltaGen;
     pPg->plogWhole = 0;
     pPg->plogNRange = 0;
+    pPg->plogNOp = 0;
+    pPg->plogOpFirst = 0;
+    pPg->plogOpLast = 0;
+    pPg->plogOpBytes = 0;
     pagerPlogStat.nPage++;
   }
+}
+
+/*
+** Operation records for the transaction being built, all pages together.
+**
+** A record says which page routine ran and with what arguments; see the
+** "Physiological log replay" section of btree.c for what they mean and
+** sqlite3BtreeRedoPageOp() for what reads them back.  Records for different
+** pages interleave as the writer works, so each page threads its own
+** through iNext rather than owning a contiguous run.
+**
+** The arena is one growable buffer owned by the pager and emptied at the end
+** of every transaction.  Pages refer into it by offset, never by pointer:
+** growing it moves it, and a page outlives the transaction that wrote it.
+**
+**   [0..3]  u32 iNext   next record for the same page, 0 for the last
+**   [4..5]  u16 nRec    payload bytes
+**   [6..7]  unused, so payloads stay 2-byte aligned
+**   [8..]   the payload btree.c wrote
+*/
+#define PAGER_OP_HDRSZ 8
+
+/* Arena size past which a compaction pass is tried before growing it again.
+** Large enough that ordinary transactions never compact, small enough that
+** the arena stays a rounding error next to the page cache. */
+#define PAGER_OP_COMPACT_AT (4*1024*1024)
+
+/*
+** Throw away the dead records in the arena.
+**
+** A page's records are reset once a frame has described them, but the bytes
+** they occupied stay where they are: records for different pages are
+** interleaved, so there is nothing to reclaim one at a time.  In a long
+** transaction that spills - which is exactly the case operation logging is
+** meant for - the arena then grows without limit while the live content
+** stays bounded by one page's worth of records per dirty page.  One
+** workload here reached 268MB of arena holding under 40MB of live records.
+**
+** So walk the dirty list, move what is still live to the front, and rewrite
+** the offsets that point at it.  Called only when the arena has outgrown
+** the live content several times over, so the copying is amortised.
+*/
+static void pagerOpCompact(Pager *pPager){
+  PgHdr *pDirty = sqlite3PcacheDirtyList(pPager->pPCache);
+  u8 *aNew;
+  u32 nNew = PAGER_OP_HDRSZ;    /* offset zero stays unusable */
+  PgHdr *p;
+
+  aNew = sqlite3_malloc((int)pPager->nOpAlloc);
+  if( aNew==0 ) return;         /* no room to compact in: harmless, carry on */
+
+  for(p=pDirty; p; p=p->pDirty){
+    u32 iOp, iLast = 0;
+    if( p->plogGen!=pPager->iDeltaGen || p->plogOpFirst==0 ) continue;
+    iOp = p->plogOpFirst;
+    p->plogOpFirst = 0;
+    while( iOp ){
+      int nRec = 0;
+      u32 iNext = 0;
+      const u8 *aRec = sqlite3PagerOpRecord(p, iOp, &nRec, &iNext);
+      u32 iAt;
+      if( aRec==0 || nRec<=0 ) break;
+      iAt = (nNew + 1) & ~1u;
+      if( iAt + PAGER_OP_HDRSZ + (u32)nRec > pPager->nOpAlloc ) break;
+      memcpy(&aNew[iAt], aRec - PAGER_OP_HDRSZ, PAGER_OP_HDRSZ + (u32)nRec);
+      sqlite3Put4byte(&aNew[iAt], 0);
+      /* Verify builds keep a page image after each record so the coverage
+      ** check can say which record first went wrong.  Those are not carried
+      ** over - they are a diagnostic, not part of the log - so say they are
+      ** gone rather than leave the flag pointing at whatever is there now. */
+      aNew[iAt+6] = 0;
+      if( iLast ) sqlite3Put4byte(&aNew[iLast], iAt);
+      else        p->plogOpFirst = iAt;
+      iLast = iAt;
+      nNew = iAt + PAGER_OP_HDRSZ + (u32)nRec;
+      iOp = iNext;
+    }
+    p->plogOpLast = iLast;
+    if( p->plogOpFirst==0 ){
+      /* Could not be moved, so nothing describes this page any more. */
+      p->plogNOp = 0;
+      p->plogOpBytes = 0;
+      pagerDeltaWhole(pPager, p);
+    }
+  }
+  memcpy(pPager->aOpArena, aNew, nNew);
+  pPager->nOpArena = nNew;
+  sqlite3_free(aNew);
+}
+
+static int pagerOpAppend(Pager *pPager, PgHdr *pPg, const u8 *aRec, int nRec){
+  u32 iRec;
+  u32 nNeed;
+
+  assert( nRec>0 && nRec<=65535 );
+  if( pPager->nOpArena==0 ){
+    /* Offset zero has to stay unusable: it is how a page says "no records". */
+    pPager->nOpArena = PAGER_OP_HDRSZ;
+  }
+  /* Before growing again, see whether most of the arena is dead.  The live
+  ** content cannot exceed one page per dirty page, so once the arena is
+  ** past a few megabytes it is worth a compaction pass rather than another
+  ** doubling. */
+  if( pPager->nOpArena > PAGER_OP_COMPACT_AT ){
+    pagerOpCompact(pPager);
+  }
+  iRec = (pPager->nOpArena + 1) & ~1u;      /* keep payloads 2-byte aligned */
+  nNeed = iRec + PAGER_OP_HDRSZ + (u32)nRec;
+  if( nNeed>pPager->nOpAlloc ){
+    u32 nNew = pPager->nOpAlloc ? pPager->nOpAlloc*2 : 8192;
+    u8 *aNew;
+    while( nNew<nNeed ) nNew *= 2;
+    aNew = sqlite3Realloc(pPager->aOpArena, nNew);
+    if( aNew==0 ) return SQLITE_NOMEM_BKPT;
+    pPager->aOpArena = aNew;
+    pPager->nOpAlloc = nNew;
+  }
+  sqlite3Put4byte(&pPager->aOpArena[iRec], 0);
+  pPager->aOpArena[iRec+4] = (u8)(nRec & 0xff);
+  pPager->aOpArena[iRec+5] = (u8)(nRec >> 8);
+  pPager->aOpArena[iRec+6] = 0;
+  pPager->aOpArena[iRec+7] = 0;
+  memcpy(&pPager->aOpArena[iRec+PAGER_OP_HDRSZ], aRec, nRec);
+  pPager->nOpArena = nNeed;
+#ifdef LIBSQL_PLOG_VERIFY
+  /* Keep the page as this record found it, so pagerPlogCheckCoverage() can
+  ** say which record is the first to be handed the wrong input. */
+  {
+    u32 iImg = (pPager->nOpArena + 7) & ~7u;
+    u32 nNeed2 = iImg + (u32)pPager->pageSize;
+    if( nNeed2>pPager->nOpAlloc ){
+      u32 nNew2 = pPager->nOpAlloc ? pPager->nOpAlloc*2 : 8192;
+      u8 *aNew2;
+      while( nNew2<nNeed2 ) nNew2 *= 2;
+      aNew2 = sqlite3Realloc(pPager->aOpArena, nNew2);
+      if( aNew2 ){ pPager->aOpArena = aNew2; pPager->nOpAlloc = nNew2; }
+    }
+    /* Out of memory just means this record keeps no image, and the check
+    ** skips it.  Nothing here is load-bearing for the log itself. */
+    if( nNeed2<=pPager->nOpAlloc ){
+      memcpy(&pPager->aOpArena[iImg], pPg->pData, pPager->pageSize);
+      pPager->aOpArena[iRec+6] = 1;            /* image present */
+      pPager->nOpArena = nNeed2;
+    }
+  }
+#endif
+
+  if( pPg->plogOpFirst==0 ){
+    pPg->plogOpFirst = iRec;
+  }else{
+    sqlite3Put4byte(&pPager->aOpArena[pPg->plogOpLast], iRec);
+  }
+  pPg->plogOpLast = iRec;
+  pPg->plogNOp++;
+  pPg->plogOpBytes += (u32)nRec;
+  return SQLITE_OK;
+}
+
+#ifdef LIBSQL_PLOG_VERIFY
+/*
+** Keep the page as the transaction found it.
+**
+** Physiological logging only works if every routine that modifies a page
+** says what it did.  A routine that forgets loses its change silently: the
+** frame rebuilds the page from the records it has, and the undescribed
+** bytes are simply absent.  Holding the page as it was lets
+** pagerPlogCheckCoverage() rebuild it the way recovery would and say which
+** page - and so which routine - is not accounted for.
+**
+** Taken when the page is first made writeable, which is always before the
+** change, never after.
+*/
+static void pagerPreImage(Pager *pPager, PgHdr *pPg){
+  u32 iAt;
+  if( !pagerUseWal(pPager) || !pagerPlogEnabled() ) return;
+  if( pPg->plogGen==pPager->iDeltaGen && pPg->plogPreImg!=0 ) return;
+  if( pPager->nPreArena==0 ) pPager->nPreArena = 8;  /* 0 means "none" */
+  iAt = pPager->nPreArena;
+  if( iAt + pPager->pageSize > pPager->nPreAlloc ){
+    u32 nNew = pPager->nPreAlloc ? pPager->nPreAlloc*2 : 64*1024;
+    u8 *aNew;
+    while( nNew < iAt + (u32)pPager->pageSize ) nNew *= 2;
+    aNew = sqlite3Realloc(pPager->aPreArena, nNew);
+    if( aNew==0 ) return;
+    pPager->aPreArena = aNew;
+    pPager->nPreAlloc = nNew;
+  }
+  memcpy(&pPager->aPreArena[iAt], pPg->pData, pPager->pageSize);
+  pPager->nPreArena = iAt + pPager->pageSize;
+  pagerDeltaOpen(pPager, pPg);
+  pPg->plogPreImg = iAt;
+}
+
+/*
+** Remember that pRA asked for this page to be writeable.  Only the first
+** few are kept: the list is read when the page turns out to carry an
+** undeclared change, and the routine responsible is one of these.
+*/
+static PagerDbgCaller *pagerPlogCallerSlot(Pager *pPager, u32 pgno){
+  PagerDbgCaller *pSlot;
+  if( pPager->aDbgCaller==0 ){
+    pPager->aDbgCaller = sqlite3MallocZero(
+        sizeof(PagerDbgCaller)*PAGER_DBG_NSLOT);
+    if( pPager->aDbgCaller==0 ) return 0;
+  }
+  pSlot = &pPager->aDbgCaller[pgno & (PAGER_DBG_NSLOT-1)];
+  if( pSlot->pgno!=pgno || pSlot->iGen!=pPager->iDeltaGen ){
+    pSlot->pgno = pgno;
+    pSlot->iGen = pPager->iDeltaGen;
+    pSlot->n = 0;
+  }
+  return pSlot;
+}
+
+static void pagerPlogNoteCallerImpl(PgHdr *pPg, void *pRA, const char *zWhich){
+  PagerDbgCaller *pSlot = pagerPlogCallerSlot(pPg->pPager, pPg->pgno);
+  if( pSlot && pSlot->n<PAGER_DBG_NRA ){
+    pSlot->azWhich[pSlot->n] = zWhich;
+    pSlot->aRA[pSlot->n++] = pRA;
+  }
+}
+
+/* A frame for this page has been written, so the callers that explain the
+** next one have not run yet. */
+static void pagerPlogForgetCallersImpl(PgHdr *pPg){
+  PagerDbgCaller *pSlot = pagerPlogCallerSlot(pPg->pPager, pPg->pgno);
+  if( pSlot ) pSlot->n = 0;
+}
+
+/*
+** True when byte iByte of pPg is covered by one of its declared ranges.
+**
+** The intermediate check below needs this.  A range carries the bytes as
+** they stand at the end of the transaction and is applied after every
+** operation, so between two operations the writer's page already shows a
+** range's effect while the replay does not.  Those bytes are settled by the
+** range either way, so they are not evidence of anything and have to be left
+** out of the comparison - otherwise every in-place payload overwrite looks
+** like a missing declaration and the check stops being worth reading.
+*/
+static int pagerPlogInRange(PgHdr *pPg, int nRange, int iByte){
+  int i;
+  for(i=0; i<nRange; i++){
+    int off = pPg->plogRange[2*i], len = pPg->plogRange[2*i+1];
+    if( iByte>=off && iByte<off+len ) return 1;
+  }
+  return 0;
+}
+
+/*
+** Rebuild every page in pList the way recovery would and insist it matches
+** the page the writer is about to log.  A mismatch names a routine that
+** modified the page without saying so.
+*/
+static void pagerPlogCheckCoverage(Pager *pPager, PgHdr *pList){
+  PgHdr *p;
+  u8 *aWant;
+  if( !pagerPlogOpsOn(pPager) ) return;
+  aWant = sqlite3_malloc(pPager->pageSize);
+  if( aWant==0 ) return;
+  for(p=pList; p; p=p->pDirty){
+    u32 iOp;
+    int i, iFirst = -1;
+    unsigned plogNOp0, plogNRange0;
+    int nSeen = 0;
+    int bSaid = 0;
+    if( p->plogGen!=pPager->iDeltaGen || p->plogWhole ) continue;
+    plogNOp0 = p->plogNOp;
+    plogNRange0 = p->plogNRange;
+    if( p->plogPreImg==0 ) continue;
+    memcpy(aWant, &pPager->aPreArena[p->plogPreImg], pPager->pageSize);
+    /* Operations first, then ranges - the order plog.c replays in. */
+    for(iOp=p->plogOpFirst; iOp; ){
+      int nRec = 0;
+      u32 iNext = 0;
+      const u8 *aRec = sqlite3PagerOpRecord(p, iOp, &nRec, &iNext);
+      if( aRec==0 ) break;
+      nSeen++;
+      if( sqlite3BtreeRedoPageOp(aWant, pPager->pageSize, pPager->nReserve,
+                                 p->pgno, aRec, nRec)!=SQLITE_OK ){
+        fprintf(stderr, "plog coverage: page %u replay failed\n", p->pgno);
+        abort();
+      }
+      if( aRec[-PAGER_OP_HDRSZ+6] ){
+        /* The arena kept the page as this record left it.  The first record
+        ** whose replay does not land there is the one to look at. */
+        const u8 *aWas = aRec + nRec;
+        u32 iImg = ((u32)(aWas - pPager->aOpArena) + 7) & ~7u;
+        const u8 *aImg = &pPager->aOpArena[iImg];
+        if( iImg + (u32)pPager->pageSize <= pPager->nOpArena && !bSaid ){
+          int b, bFirst = -1;
+          for(b=0; b<pPager->pageSize && bFirst<0; b++){
+            if( aImg[b]!=aWant[b]
+             && !pagerPlogInRange(p, (int)plogNRange0, b)
+            ){
+              bFirst = b;
+            }
+          }
+          if( bFirst>=0 ){
+            fprintf(stderr,
+              "plog coverage: page %u record %d of %u (code %d) replayed "
+              "differently; first differing byte %d\n",
+              p->pgno, nSeen-1, plogNOp0, aRec[0], bFirst);
+            bSaid = 1;
+          }
+        }
+      }
+      iOp = iNext;
+    }
+    for(i=0; i<p->plogNRange; i++){
+      u16 off = p->plogRange[2*i], len = p->plogRange[2*i+1];
+      memcpy(&aWant[off], (u8*)p->pData + off, len);
+    }
+    for(i=0; i<pPager->pageSize && iFirst<0; i++){
+      if( aWant[i]!=((u8*)p->pData)[i] ) iFirst = i;
+    }
+    if( iFirst>=0 ){
+      /* Fall back to the page itself.  Correct whatever the gap was, and
+      ** the counter says how much of the workload is still unaccounted. */
+      pagerPlogStat.nUncovered++;
+      p->plogWhole = 1;
+      p->plogNOp = 0;
+      p->plogOpFirst = 0;
+      p->plogOpLast = 0;
+      p->plogNRange = 0;
+      /* Name the gap.  What was declared and which bytes it failed to
+      ** account for is enough to find the routine responsible; the page
+      ** images themselves are a debugger's job. */
+      if( pagerPlogStat.nUncovered<=20 ){
+        fprintf(stderr,
+          "plog coverage: page %u not fully described; first missing byte %d "
+          "(%u ops, %u ranges)\n",
+          p->pgno, iFirst, plogNOp0, plogNRange0);
+        fprintf(stderr, "   declared:");
+        for(i=0; i<(int)plogNRange0; i++){
+          fprintf(stderr, " %u+%u", p->plogRange[2*i], p->plogRange[2*i+1]);
+        }
+        fprintf(stderr, "   undescribed:");
+        {
+          int b = 0, nSeg = 0;
+          while( b<pPager->pageSize && nSeg<8 ){
+            if( aWant[b]!=((u8*)p->pData)[b] ){
+              int b0 = b;
+              while( b<pPager->pageSize && aWant[b]!=((u8*)p->pData)[b] ) b++;
+              fprintf(stderr, " %d+%d", b0, b-b0);
+              nSeg++;
+            }else{
+              b++;
+            }
+          }
+        }
+        {
+          PagerDbgCaller *pSlot = pagerPlogCallerSlot(pPager, p->pgno);
+          fprintf(stderr, "   made writeable by:");
+          if( pSlot ){
+            for(i=0; i<(int)pSlot->n; i++){
+              /* Resolve it here: the process is relocated, so an address
+              ** printed now means nothing to atos later. */
+              Dl_info info;
+              if( dladdr(pSlot->aRA[i], &info) && info.dli_sname ){
+                fprintf(stderr, " %s:%s+%ld", pSlot->azWhich[i],
+                        info.dli_sname,
+                        (long)((char*)pSlot->aRA[i] - (char*)info.dli_saddr));
+              }else{
+                fprintf(stderr, " %s@%p", pSlot->azWhich[i], pSlot->aRA[i]);
+              }
+            }
+          }
+        }
+        fprintf(stderr, "\n");
+      }
+    }
+  }
+  sqlite3_free(aWant);
+}
+# define pagerPlogNoteCaller(A,B,C) pagerPlogNoteCallerImpl(A,B,C)
+# define pagerPlogForgetCallers(A)  pagerPlogForgetCallersImpl(A)
+#else
+# define pagerPreImage(A,B)
+# define pagerPlogCheckCoverage(A,B)
+# define pagerPlogNoteCaller(A,B,C)
+# define pagerPlogForgetCallers(A)
+#endif /* LIBSQL_PLOG_VERIFY */
+
+/*
+** True when the log is carrying operation records.  btree.c asks so that
+** editPage() can step aside: see the comment there.
+*/
+int sqlite3PagerPlogOps(Pager *pPager){
+#ifndef SQLITE_OMIT_WAL
+  return pagerPlogEnabled() && pagerPlogOpsOn(pPager);
+#else
+  return 0;
+#endif
+}
+
+/*
+** Walk one page's operation records.  The log layer owns the frame format
+** but not the arena, so it asks for records one at a time: pass the offset
+** a page's plogOpFirst gave, get the payload back and the offset of the
+** next record, until that comes back zero.
+*/
+const unsigned char *sqlite3PagerOpRecord(
+  DbPage *pPg,                    /* The page the records belong to */
+  unsigned int iOff,              /* Offset of the record wanted */
+  int *pnRec,                     /* OUT: payload bytes */
+  unsigned int *piNext            /* OUT: offset of the next, or 0 */
+){
+  Pager *pPager = pPg->pPager;
+  u8 *a;
+  if( iOff==0 || iOff+PAGER_OP_HDRSZ>pPager->nOpArena ) return 0;
+  a = &pPager->aOpArena[iOff];
+  *piNext = sqlite3Get4byte(a);
+  *pnRec = a[4] | (a[5]<<8);
+  return &a[PAGER_OP_HDRSZ];
+}
+
+/*
+** A frame for pPg has just been written, so everything recorded so far is
+** now described by it.  Start again: the next frame for this page has to
+** say what happened from here, not from the start of the transaction.
+**
+** A page is written more than once in a transaction when the cache spills
+** it before the commit.  Ranges tolerated that - writing the same bytes
+** twice lands on the same values - but an operation applied twice drops
+** two cells where one was meant to go.
+*/
+void sqlite3PagerFrameWritten(DbPage *pPg){
+  pPg->plogNRange = 0;
+  pPg->plogNOp = 0;
+  pPg->plogOpFirst = 0;
+  pPg->plogOpLast = 0;
+  pPg->plogOpBytes = 0;
+  pPg->plogWhole = 0;
+#ifdef LIBSQL_PLOG_VERIFY
+  /* The page as it stands is what the next frame builds on. */
+  pPg->plogPreImg = 0;
+  pagerPlogForgetCallers(pPg);
+  pagerPreImage(pPg->pPager, pPg);
+#endif
+}
+
+/*
+** Say that pPg changed in a way nothing will describe, so the log must
+** carry the page itself.
+**
+** Operation logging drops the pessimistic default in sqlite3PagerWrite(),
+** which leaves the routines that rewrite a page wholesale - copying content
+** in from a sibling, say - with no way to be accounted for.  There is no
+** compact record for those: what landed on the page came from somewhere
+** else, so the page is the smallest honest description of it.
+*/
+int sqlite3PagerWriteWhole(DbPage *pPg){
+  Pager *pPager = pPg->pPager;
+  int rc;
+  if( pPg->pCache==0 ) return SQLITE_OK;      /* a page being replayed */
+  rc = pagerWriteImpl(pPg);
+  if( rc!=SQLITE_OK ) return rc;
+  pagerPreImage(pPager, pPg);
+  pagerPlogNoteCaller(pPg, __builtin_return_address(0), "Whole");
+  pagerDeltaWhole(pPager, pPg);
+  return SQLITE_OK;
+}
+
+/*
+** Record an operation against pPg.  The page still has to be writeable, so
+** this goes through the same path sqlite3PagerWrite() does; the difference
+** is only what reaches the log.
+**
+** Falling back to the whole page is always safe, so every failure here -
+** out of memory, too many records - does that rather than propagating.
+*/
+int sqlite3PagerWriteOp(DbPage *pPg, const unsigned char *aRec, int nRec){
+  Pager *pPager = pPg->pPager;
+  int rc = pagerWriteImpl(pPg);
+  if( rc!=SQLITE_OK ) return rc;
+  pagerPreImage(pPager, pPg);
+  pagerPlogNoteCaller(pPg, __builtin_return_address(0), "Op");
+  if( !pagerUseWal(pPager) || !pagerPlogEnabled() || !pagerPlogOpsOn(pPager) ){
+    pagerDeltaWhole(pPager, pPg);
+    return SQLITE_OK;
+  }
+  pagerDeltaOpen(pPager, pPg);
+  if( pPg->plogWhole ) return SQLITE_OK;
+  /* Past a page's worth of records the page itself is the cheaper thing to
+  ** send, and the log's assembly buffer is sized on that promise. */
+  if( pPg->plogNOp>=PAGER_PLOG_MAXOP
+   || pPg->plogOpBytes + (u32)nRec > (u32)pPager->pageSize
+   || pagerOpAppend(pPager, pPg, aRec, nRec)!=SQLITE_OK
+  ){
+    pagerPlogStat.nOpOverflow++;
+    pagerDeltaWhole(pPager, pPg);
+  }else{
+    pagerPlogStat.nOp++;
+  }
+  return SQLITE_OK;
 }
 
 /*
@@ -3562,7 +4170,12 @@ static void pagerDeltaRange(Pager *pPager, PgHdr *pPg, int iOff, int nByte){
   int n, i, j;
 
   if( !pagerUseWal(pPager) || !pagerPlogEnabled() ) return;
-  if( iOff<0 || nByte<=0 || iOff+nByte>pPager->pageSize ){
+  /* Ranges are {u16 offset, u16 length} pairs, so a length of 65536 - which
+  ** a 65536 byte page can produce - has no representation.  Say so rather
+  ** than storing it as zero. */
+  if( iOff<0 || nByte<=0 || iOff+nByte>pPager->pageSize
+   || iOff>0xffff || nByte>0xffff
+  ){
     pagerDeltaWhole(pPager, pPg);     /* cannot describe it: log it all */
     return;
   }
@@ -3601,12 +4214,51 @@ static void pagerDeltaRange(Pager *pPager, PgHdr *pPg, int iOff, int nByte){
 }
 
 /*
+** The content of pPg was replaced wholesale by something that is not a
+** write: a savepoint rollback putting the page back as the savepoint found
+** it, or a transaction rollback reloading it from the database.
+**
+** Whatever this transaction had recorded for the page describes changes that
+** have just been undone, so the records are not merely incomplete - they are
+** wrong, and replaying them would rebuild a page that never existed.  Throw
+** them away and let the log carry the page itself.
+**
+** A savepoint rollback is the case that matters.  A full rollback ends the
+** transaction and bumps the generation, which makes any stale description
+** unreadable anyway; ROLLBACK TO leaves the transaction open, so the page
+** carries its old records straight into the next frame.
+*/
+static void pagerPageRestored(Pager *pPager, PgHdr *pPg){
+  if( !pagerUseWal(pPager) || !pagerPlogEnabled() ) return;
+  pagerDeltaOpen(pPager, pPg);
+  pPg->plogNOp = 0;
+  pPg->plogOpFirst = 0;
+  pPg->plogOpLast = 0;
+  pPg->plogOpBytes = 0;
+  pPg->plogNRange = 0;
+  pPg->plogWhole = 0;              /* so the whole page is counted below */
+  pagerDeltaWhole(pPager, pPg);
+#ifdef LIBSQL_PLOG_VERIFY
+  /* The restored content is what the next frame builds on. */
+  pPg->plogPreImg = 0;
+  pagerPlogForgetCallers(pPg);
+  pagerPreImage(pPager, pPg);
+#endif
+}
+
+/*
 ** End of transaction.  Bumping the generation is all it takes: every page
 ** still holding ranges from this transaction now reads as stale, and nothing
 ** has to be found, walked or freed.
 */
 static void pagerDeltaClear(Pager *pPager){
   pPager->iDeltaGen++;
+  /* The arena is emptied rather than freed: the next transaction wants it
+  ** back, and every page pointing into it now reads as stale anyway. */
+  pPager->nOpArena = 0;
+#ifdef LIBSQL_PLOG_VERIFY
+  pPager->nPreArena = 0;
+#endif
 }
 #endif /* SQLITE_OMIT_WAL */
 
@@ -3674,12 +4326,13 @@ static int pagerWalFrames(
    && pPager->nReserve>=PAGER_PLOG_LSN_SZ
   ){
     for(p=pList; p; p=p->pDirty){
-      p->plogLsn = 1;
+      p->plogReserve = (unsigned char)pPager->nReserve;
       pagerDeltaRange(pPager, p, pPager->pageSize - PAGER_PLOG_LSN_SZ,
                       PAGER_PLOG_LSN_SZ);
     }
   }
 
+  pagerPlogCheckCoverage(pPager, pList);
   rc = pPager->wal->methods.xFrames(pPager->wal->pData,
       pPager->pageSize, pList, nTruncate, isCommit, pPager->walSyncFlags, NULL
   );
@@ -4682,6 +5335,11 @@ int sqlite3PagerClose(Pager *pPager, sqlite3 *db){
   sqlite3OsClose(pPager->fd);
   sqlite3PageFree(pTmp);
   pagerDeltaClear(pPager);
+  sqlite3_free(pPager->aOpArena);
+#ifdef LIBSQL_PLOG_VERIFY
+  sqlite3_free(pPager->aPreArena);
+  sqlite3_free(pPager->aDbgCaller);
+#endif
   sqlite3PcacheClose(pPager->pPCache);
   assert( !pPager->aSavepoint && !pPager->pInJournal );
   assert( !isOpen(pPager->jfd) && !isOpen(pPager->sjfd) );
@@ -6727,8 +7385,60 @@ static int pagerWriteImpl(PgHdr *pPg){
 ** cannot describe its write uses it.
 */
 int sqlite3PagerWrite(PgHdr *pPg){
-  int rc = pagerWriteImpl(pPg);
-  if( rc==SQLITE_OK ) pagerDeltaWhole(pPg->pPager, pPg);
+  int rc;
+  /* A page detached from the pager, being rebuilt by log replay, is
+  ** writeable by construction and has no pager to ask.  The btree routines
+  ** replay runs call this on their way in, so answer for them here rather
+  ** than making every one of them know the difference. */
+  if( pPg->pCache==0 ) return SQLITE_OK;
+  rc = pagerWriteImpl(pPg);
+  if( rc!=SQLITE_OK ) return rc;
+  pagerPreImage(pPg->pPager, pPg);
+  pagerPlogNoteCaller(pPg, __builtin_return_address(0), "Write");
+  /* Making a page writeable says nothing about what will be done to it, so
+  ** assume the worst and send the whole page.  Every caller that can describe
+  ** its write has somewhere better to go: sqlite3PagerWriteRange() for a byte
+  ** range, sqlite3PagerWriteOp() for an operation, or - when the caller is
+  ** about to run a routine that will log the change itself -
+  ** sqlite3PagerWriteDelta().
+  **
+  ** This default is what makes a missed call site cost bytes instead of
+  ** losing a change.  The log once dropped it under LIBSQL_PLOG_OPS, on the
+  ** theory that every routine modifying a page declares what it did; the
+  ** freelist in allocateBtreePage() did not, and the deltas it produced were
+  ** silently wrong.  Correctness here must not rest on an exhaustive audit. */
+  pagerDeltaWhole(pPg->pPager, pPg);
+  return rc;
+}
+
+/*
+** As sqlite3PagerWrite(), but the caller promises that every change it goes
+** on to make will be described - either as a byte range or as an operation
+** record.  Getting that promise wrong loses data, so it is only for the
+** routines in btree.c that hand their own records to the log.
+**
+** Without operation logging there is nothing to describe a change in, so
+** this is the same as sqlite3PagerWrite().
+*/
+int sqlite3PagerWriteDelta(PgHdr *pPg){
+  int rc;
+  if( pPg->pCache==0 ) return SQLITE_OK;      /* a page being replayed */
+  rc = pagerWriteImpl(pPg);
+  if( rc!=SQLITE_OK ) return rc;
+  pagerPreImage(pPg->pPager, pPg);
+  pagerPlogNoteCaller(pPg, __builtin_return_address(0), "Delta");
+#ifndef SQLITE_OMIT_WAL
+  /* btree.c makes a page writeable before it runs the routine that will
+  ** describe the change, so marking it whole here would defeat the record
+  ** that is about to arrive.  Build with LIBSQL_PLOG_VERIFY to check the
+  ** promise: each record is replayed as it is written and the bytes
+  ** compared, and the page is rebuilt from its records before it is
+  ** logged. */
+  if( !pagerPlogOpsOn(pPg->pPager) )
+#endif
+  {
+    pagerDeltaWhole(pPg->pPager, pPg);
+  }
   return rc;
 }
 
@@ -6743,6 +7453,10 @@ int sqlite3PagerWrite(PgHdr *pPg){
 */
 int sqlite3PagerWriteRange(PgHdr *pPg, int iOff, int nByte){
   int rc = pagerWriteImpl(pPg);
+  if( rc==SQLITE_OK ) pagerPreImage(pPg->pPager, pPg);
+  if( rc==SQLITE_OK ){
+    pagerPlogNoteCaller(pPg, __builtin_return_address(0), "Range");
+  }
   if( rc==SQLITE_OK ) pagerDeltaRange(pPg->pPager, pPg, iOff, nByte);
   return rc;
 }

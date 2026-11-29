@@ -227,6 +227,11 @@ typedef struct sqlite3_wal {
   unsigned int iReCksum;              /* On commit, recalculate checksums from here */
   const char *zWalName;               /* Name of WAL file */
   unsigned int nCkpt;                 /* Checkpoint sequence counter in the wal-header */
+  unsigned int iFrameHigh;            /* Highest frame number handed out */
+  unsigned int iStampGen;             /* Page-LSN generation; see plog.c.
+                                      ** Rises whenever frame numbers start
+                                      ** over, so a {generation, frame} pair
+                                      ** never names two different writes. */
   unsigned char lockError;            /* True if a locking error has occurred */
   WalIndexHdr *pSnapshot;             /* Start transaction here if not NULL */
   int bGetSnapshot;                   /* Transaction opened for sqlite3_get_snapshot() */
