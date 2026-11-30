@@ -1,0 +1,3 @@
+dyld[9189]: Library not loaded: /usr/local/lib/liblibsql.0.dylib
+  Referenced from: <37A2F1A5-58E6-3D4E-A51D-E0D078214A4D> /Users/jiwan/DBS/libsql-sqlite3/benchmark/benchtest
+  Reason: tried: '/usr/local/lib/liblibsql.0.dylib' (no such file), '/System/Volumes/Preboot/Cryptexes/OS/usr/local/lib/liblibsql.0.dylib' (no such file), '/usr/local/lib/liblibsql.0.dylib' (no such file)
