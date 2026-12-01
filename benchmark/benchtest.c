@@ -12,6 +12,71 @@
 #define eprintf(...) fprintf(stderr, __VA_ARGS__)
 #define ensure(condition, ...) { if (!(condition)) { eprintf(__VA_ARGS__); exit(1); } }
 
+/*
+** clock() counts processor time, so it stops while the thread waits on
+** storage - exactly the part a filesystem experiment is about.  Both are
+** recorded from here on: the gap between them is the I/O wait.
+*/
+static double wallNow(void){
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec + ts.tv_nsec*1e-9;
+}
+
+/*
+** The mean hides what matters.  A foreground cleaning stall is rare and
+** large: a hundred 300ms stalls over 100k inserts add 300us to a 4.6ms
+** mean - indistinguishable from noise - while being the whole of what the
+** caller feels.  They separate out here as a second bump and nowhere else.
+**
+** Bucket b holds [2^b, 2^(b+1)) microseconds, so a percentile is only ever
+** the bucket it lands in.  That is enough to tell a 400us insert from a
+** 300ms stall, which is the only distinction being asked for.
+*/
+#define LAT_NBUCKET 32
+static long long aLat[LAT_NBUCKET];
+static long long nLat = 0;
+static double mxLat = 0.0;
+
+static void latAdd(double seconds){
+  double us = seconds*1e6;
+  int b = 0;
+  while( us >= 2.0 && b < LAT_NBUCKET-1 ){ us /= 2.0; b++; }
+  aLat[b]++;
+  nLat++;
+  if( seconds > mxLat ) mxLat = seconds;
+}
+
+static double latPct(double p){
+  long long want = (long long)(nLat*p), seen = 0;
+  int b;
+  for(b = 0; b < LAT_NBUCKET; b++){
+    seen += aLat[b];
+    if( seen >= want ) return (double)(1LL<<b);
+  }
+  return 0.0;
+}
+
+static void latReport(void){
+  int b, lo = -1, hi = 0;
+  if( nLat == 0 ) return;
+  for(b = 0; b < LAT_NBUCKET; b++){
+    if( aLat[b] ){ if( lo < 0 ) lo = b; hi = b; }
+  }
+  printf("  latency: p50=%.0fus p99=%.0fus p99.9=%.0fus max=%.0fus\n",
+         latPct(0.50), latPct(0.99), latPct(0.999), mxLat*1e6);
+  for(b = lo; b <= hi; b++){
+    if( aLat[b] == 0 ) continue;
+    printf("    >=%10lldus %lld\n", 1LL<<b, aLat[b]);
+  }
+}
+
+static void latReset(void){
+  memset(aLat, 0, sizeof(aLat));
+  nLat = 0;
+  mxLat = 0.0;
+}
+
 int create_query_template(char* query, char* template, char** parameters, int* lengths, int* types) {
   bool in_quote = false; 
   bool in_digit = false;
@@ -99,6 +164,9 @@ int main(int argc, char* argv[]) {
   double total_select_time = 0;
   double total_insert_time = 0;
   double total_delete_time = 0;
+  double total_select_wall = 0;
+  double total_insert_wall = 0;
+  double total_delete_wall = 0;
   long long total_reads = 0;
   long long total_writes = 0;
   int total_selects = 0;
@@ -122,14 +190,16 @@ int main(int argc, char* argv[]) {
       // print & reset stat
       printf("%s (%s):\n", line + 3, argv[1]);
       int total_queries = total_selects + total_inserts + total_deletes;
+      /* The first number stays the cpu average so the harnesses that read
+      ** field 2 of this line keep working; wall is what the caller waited. */
       if (total_selects > 0) {
-        printf("  select: %.2f micros (avg.), %d (count)\n", total_select_time / total_selects * 1000000, total_selects);
+        printf("  select: %.2f micros (avg.), %d (count), %.2f wall\n", total_select_time / total_selects * 1000000, total_selects, total_select_wall / total_selects * 1000000);
       }
       if (total_inserts > 0) {
-        printf("  insert: %.2f micros (avg.), %d (count)\n", total_insert_time / total_inserts * 1000000, total_inserts);
+        printf("  insert: %.2f micros (avg.), %d (count), %.2f wall\n", total_insert_time / total_inserts * 1000000, total_inserts, total_insert_wall / total_inserts * 1000000);
       }
       if (total_deletes > 0) {
-        printf("  delete: %.2f micros (avg.), %d (count)\n", total_delete_time / total_deletes * 1000000, total_deletes);
+        printf("  delete: %.2f micros (avg.), %d (count), %.2f wall\n", total_delete_time / total_deletes * 1000000, total_deletes, total_delete_wall / total_deletes * 1000000);
       }
       struct stat st;
       stat(argv[2], &st);
@@ -140,13 +210,18 @@ int main(int argc, char* argv[]) {
       if( total_writes > 0 ){
         printf("  writes: %.2f (avg.), %lld (total)\n", total_writes * 1.0 / total_queries, total_reads);
       }
+      latReport();
       fflush(stdout);
 
-      total_reads = 0; 
-      total_writes = 0; 
-      total_select_time = 0; 
-      total_insert_time = 0; 
-      total_delete_time = 0; 
+      latReset();
+      total_reads = 0;
+      total_writes = 0;
+      total_select_time = 0;
+      total_insert_time = 0;
+      total_delete_time = 0;
+      total_select_wall = 0;
+      total_insert_wall = 0;
+      total_delete_wall = 0;
       total_selects = 0; 
       total_inserts = 0; 
       total_deletes = 0; 
@@ -185,11 +260,15 @@ int main(int argc, char* argv[]) {
         }
       }
       time_t start_time, end_time;
-      start_time = clock();
+      double wall_start, wall_end;
       double* total_time = 0;
+      double* total_wall = 0;
       int* total_count = 0;
+      wall_start = wallNow();
+      start_time = clock();
       if (strncmp(prepared, "SELECT", 6) == 0) {
         total_time = &total_select_time;
+        total_wall = &total_select_wall;
         total_count = &total_selects;
 
         do {
@@ -198,12 +277,14 @@ int main(int argc, char* argv[]) {
         ensure(rc == SQLITE_DONE, "SELECT query finished incorrectly: %s", sqlite3_errmsg(db));
       } else if (strncmp(prepared, "INSERT", 6) == 0) {
         total_time = &total_insert_time;
+        total_wall = &total_insert_wall;
         total_count = &total_inserts;
 
         rc = sqlite3_step(statement);
         ensure(rc == SQLITE_DONE, "INSERT query finished incorrectly: %s", sqlite3_errmsg(db));
       } else if (strncmp(prepared, "DELETE", 6) == 0) {
         total_time = &total_delete_time;
+        total_wall = &total_delete_wall;
         total_count = &total_deletes;
 
         rc = sqlite3_step(statement);
@@ -212,9 +293,12 @@ int main(int argc, char* argv[]) {
         ensure(false, "unexpected query type: %s\n", prepared);
       }
       end_time = clock();
+      wall_end = wallNow();
       total_reads += sqlite3_stmt_status(statement, 1025, 1);
       total_writes += sqlite3_stmt_status(statement, 1026, 1);
       *total_time += (end_time - start_time) * 1.0 / CLOCKS_PER_SEC;
+      *total_wall += wall_end - wall_start;
+      latAdd(wall_end - wall_start);
       *total_count += 1;
     } else {
       int rc = sqlite3_exec(db, line, 0, 0, &error);
