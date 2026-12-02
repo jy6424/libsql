@@ -1847,6 +1847,9 @@ recovery_error:
 static void plogIndexClose(Wal *pWal, int isDelete){
   sqlite3_free(pWal->aPlogBody);
   pWal->aPlogBody = 0;
+  sqlite3_free(pWal->aPlogWrBuf);
+  pWal->aPlogWrBuf = 0;
+  pWal->nPlogWrBufAlloc = 0;
   sqlite3_free(pWal->aFrameOff);
   pWal->aFrameOff = 0;
   pWal->nFrameOff = 0;
@@ -4359,7 +4362,35 @@ typedef struct PlogWriter {
   sqlite3_int64 iSyncPoint;    /* Fsync at this offset */
   int syncFlags;               /* Flags for the fsync */
   int szPage;                  /* Size of one page */
+  /* Frames are only ever appended, so every write a transaction makes lands
+  ** immediately after the one before it.  Collecting them here turns the
+  ** three OsWrite calls a frame costs - header, body, padding - into one
+  ** write per transaction.  wal.c could not be bothered: its frames are a
+  ** page each, so the syscall is cheap next to what it carries.  A plog
+  ** frame is a few hundred bytes, and at that size the call costs more than
+  ** the bytes do.
+  */
+  unsigned char *aBuf;         /* Pending bytes, or 0 to write through */
+  int nBuf;                    /* Bytes held in aBuf */
+  int szBuf;                   /* Bytes aBuf can hold */
+  sqlite3_int64 iBufOff;       /* File offset that aBuf[0] belongs at */
 } PlogWriter;
+
+/*
+** Put the pending bytes in the file.  Anything that looks at the WAL by any
+** route other than this writer - a read-back, a truncate, an fsync - has to
+** call this first.
+*/
+static int plogWriterFlush(PlogWriter *p){
+  int rc;
+  if( p->nBuf==0 ){
+    return SQLITE_OK;
+  }
+  rc = sqlite3OsWrite(p->pFd, p->aBuf, p->nBuf, p->iBufOff);
+  p->iBufOff += p->nBuf;
+  p->nBuf = 0;
+  return rc;
+}
 
 /*
 ** Write iAmt bytes of content into the WAL file beginning at iOffset.
@@ -4376,6 +4407,29 @@ static int plogWriteToLog(
   sqlite3_int64 iOffset      /* Start writing at this offset */
 ){
   int rc;
+  /* Buffer only a plain append, and only while no sync point splits it.
+  ** Anything else drains what is held first, so the file sees the two in
+  ** the order they were handed over. */
+  if( p->aBuf!=0 && p->iSyncPoint==0 ){
+    if( p->nBuf>0 && iOffset!=p->iBufOff+p->nBuf ){
+      rc = plogWriterFlush(p);
+      if( rc ) return rc;
+    }
+    if( iAmt<=p->szBuf-p->nBuf ){
+      if( p->nBuf==0 ){
+        p->iBufOff = iOffset;
+      }
+      memcpy(p->aBuf+p->nBuf, pContent, iAmt);
+      p->nBuf += iAmt;
+      return SQLITE_OK;
+    }
+    /* Too big to hold.  Drain and let it go straight out. */
+    rc = plogWriterFlush(p);
+    if( rc ) return rc;
+  }else if( p->aBuf!=0 ){
+    rc = plogWriterFlush(p);
+    if( rc ) return rc;
+  }
   if( iOffset<p->iSyncPoint && iOffset+iAmt>=p->iSyncPoint ){
     int iFirstAmt = (int)(p->iSyncPoint - iOffset);
     rc = sqlite3OsWrite(p->pFd, pContent, iFirstAmt, iOffset);
@@ -4549,6 +4603,14 @@ static int plogFrames(
   w.iSyncPoint = 0;
   w.syncFlags = sync_flags;
   w.szPage = szPage;
+  /* The buffer belongs to the Wal, not to this call: there are a dozen error
+  ** returns below and none of them would free it.  Unflushed bytes on such a
+  ** return are no loss - the transaction did not commit, and recovery stops
+  ** at the last frame that is whole. */
+  w.aBuf = pWal->aPlogWrBuf;
+  w.szBuf = pWal->nPlogWrBufAlloc;
+  w.nBuf = 0;
+  w.iBufOff = 0;
   iOffset = plogFrameOffset(pWal, iFrame+1);
   if( iOffset<0 ) return SQLITE_IOERR_WRITE;
 
@@ -4592,6 +4654,17 @@ static int plogFrames(
   if( pWal->aPlogBody==0 ){
     pWal->aPlogBody = sqlite3_malloc(2*szPage + 4*PLOG_MAXRANGE + 512);
     if( pWal->aPlogBody==0 ) return SQLITE_NOMEM_BKPT;
+  }
+  /* Enough for a whole transaction of narrow frames, so the common commit
+  ** leaves as one write.  A frame larger than this is written through and
+  ** costs what it always did. */
+  if( pWal->aPlogWrBuf==0 ){
+    int n = 64*1024;
+    pWal->aPlogWrBuf = sqlite3_malloc(n);
+    if( pWal->aPlogWrBuf==0 ) return SQLITE_NOMEM_BKPT;
+    pWal->nPlogWrBufAlloc = n;
+    w.aBuf = pWal->aPlogWrBuf;
+    w.szBuf = n;
   }
 
   for(p=pList; p; p=p->pDirty){
@@ -4771,6 +4844,10 @@ plog_whole_page:
     if( rc ) return rc;
     p->flags |= PGHDR_WAL_APPEND;
 #ifdef LIBSQL_PLOG_VERIFY
+    /* The check below reads the frame back out of the file, so it has to be
+    ** there.  Buffering is given up for the length of a verify build. */
+    rc = plogWriterFlush(&w);
+    if( rc ) return rc;
     /* Read the frame back the way a checkpoint would and insist it rebuilds
     ** the page.  This is the claim the whole scheme rests on, and it covers
     ** what the per-operation check in btree.c cannot: the chain back to the
@@ -4830,6 +4907,12 @@ plog_whole_page:
 #endif
     sqlite3PagerFrameWritten(p);
   }
+
+  /* Every frame is in the file from here on.  The fsync below, the truncate
+  ** after it and anything that reads the WAL all need that to be true, so
+  ** this is the one place the buffer is drained on the way out. */
+  rc = plogWriterFlush(&w);
+  if( rc ) return rc;
 
   /* If this is the end of a transaction, then we might need to pad
   ** the transaction and/or sync the WAL file.

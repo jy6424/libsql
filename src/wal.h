@@ -245,6 +245,8 @@ typedef struct sqlite3_wal {
   unsigned int nFrameOff;             /* Frames whose offset is known */
   unsigned int nFrameOffAlloc;        /* Allocated entries in aFrameOff */
   unsigned char *aPlogBody;           /* Scratch for assembling a frame body */
+  unsigned char *aPlogWrBuf;          /* Pending log bytes; see plogWriteToLog() */
+  int nPlogWrBufAlloc;                /* Bytes allocated at aPlogWrBuf */
 } sqlite3_wal;
 
 struct libsql_wal {
