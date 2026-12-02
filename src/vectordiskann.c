@@ -237,6 +237,9 @@ struct DiskAnnSearchCtx {
   DiskAnnNode *visitedList;     /* list of all visited candidates (so, candidates from aCandidates array either got replaced or moved to the visited list) */
   unsigned int nUnvisited;      /* amount of unvisited candidates in the aCadidates array */
   int blobMode;                 /* DISKANN_BLOB_READONLY if we wont modify node blobs; DISKANN_BLOB_WRITABLE - otherwise */
+  int bQuerySums;               /* true when the two below are filled in */
+  u32 nQuerySum;                /* sum of query.pEdge's quantized components */
+  u32 nQuerySumSq;              /* and of their squares; the query does not change for the length of a search */
 };
 
 /**************************************************************************
@@ -498,6 +501,19 @@ void nodeBinEdge(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot, int iEdg
   }
 }
 
+/*
+** The square sum nodeBinReplaceEdge left in the first four bytes of the
+** edge's metadata, or zero for a block written before those bytes were put
+** to use - which the distance routine treats as "compute it yourself".
+*/
+u32 nodeBinEdgeSumSq(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot, int iEdge) {
+  int offset = nodeEdgesMetadataOffset(pIndex) + iEdge * edgeMetadataSize(pIndex->nFormatVersion);
+
+  assert( offset + edgeMetadataSize(pIndex->nFormatVersion) <= pBlobSpot->nBufferSize );
+
+  return readLE32(pBlobSpot->pBuffer + offset);
+}
+
 int nodeBinEdgeFindIdx(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot, u64 nRowid) {
   int i, nEdges = nodeBinEdges(pIndex, pBlobSpot);
   // todo: if edges will be sorted by identifiers we can use binary search here (although speed up will be visible only on pretty loaded nodes: >128 edges)
@@ -537,6 +553,16 @@ void nodeBinReplaceEdge(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int iRe
   assert( edgeMetaOffset + edgeMetadataSize(pIndex->nFormatVersion) <= pBlobSpot->nBufferSize );
 
   vectorSerializeToBlob(pVector, pBlobSpot->pBuffer + edgeVectorOffset, pIndex->nEdgeVectorSize);
+  /* The first four bytes of an edge's metadata have never been used.  The
+  ** square sum of a f8 edge fits there - 255^2 * 65536 stays inside u32 - and
+  ** it belongs to the stored copy alone, so computing it once here spares
+  ** every later search an inner-loop accumulator.  Blocks written before this
+  ** carry zero, which vectorF8DistanceL2Pre reads as "not known". */
+  if( pIndex->nEdgeVectorType == VECTOR_TYPE_FLOAT8 ){
+    u32 sum, sumSq;
+    vectorF8Sums(pVector, &sum, &sumSq);
+    writeLE32(pBlobSpot->pBuffer + edgeMetaOffset, sumSq);
+  }
   writeLE32(pBlobSpot->pBuffer + edgeMetaOffset + sizeof(u32), *((u32*)&distance));
   writeLE64(pBlobSpot->pBuffer + edgeMetaOffset + sizeof(u64), nRowid);
 
@@ -1158,6 +1184,17 @@ static int diskAnnSearchCtxInit(const DiskAnnIndex *pIndex, DiskAnnSearchCtx *pC
   pCtx->nUnvisited = 0;
   pCtx->blobMode = blobMode;
 
+  /* One query is measured against a couple of thousand edges, so its own two
+  ** sums are worth taking once here rather than inside every distance.  Only
+  ** the f8 L2 expansion has a use for them. */
+  pCtx->bQuerySums = 0;
+  pCtx->nQuerySum = 0;
+  pCtx->nQuerySumSq = 0;
+  if( pIndex->nDistanceFunc == VECTOR_METRIC_TYPE_L2 && pIndex->nEdgeVectorType == VECTOR_TYPE_FLOAT8 ){
+    vectorF8Sums(pCtx->query.pEdge, &pCtx->nQuerySum, &pCtx->nQuerySumSq);
+    pCtx->bQuerySums = 1;
+  }
+
   if( pCtx->aDistances != NULL && pCtx->aCandidates != NULL && pCtx->aTopDistances != NULL && pCtx->aTopCandidates != NULL ){
     return SQLITE_OK;
   }
@@ -1337,11 +1374,21 @@ static int diskAnnReplaceEdgeIdx(
   int i, nEdges, nMaxEdges, iReplace = -1;
   Vector nodeVector, edgeVector;
   float nodeToNew, nodeToReplace;
+  int bNewSums = 0;
+  u32 nNewSum = 0, nNewSumSq = 0;
 
   nEdges = nodeBinEdges(pIndex, pNodeBlob);
   nMaxEdges = nodeEdgesMaxCount(pIndex);
   nodeBinVector(pIndex, pNodeBlob, &nodeVector);
   loadVectorPair(pPlaceholder, &nodeVector);
+
+  /* The inserted vector is held against every edge of this node below, the
+  ** same way the query is during a search, so its sums come out of the loop
+  ** too.  L2 is symmetric, which is why it can take the first slot. */
+  if( pIndex->nDistanceFunc == VECTOR_METRIC_TYPE_L2 && pIndex->nEdgeVectorType == VECTOR_TYPE_FLOAT8 ){
+    vectorF8Sums(pNewVector->pEdge, &nNewSum, &nNewSumSq);
+    bNewSums = 1;
+  }
 
   // we need to evaluate potentially approximate distance here in order to correctly compare it with edge distances
   nodeToNew = diskAnnVectorDistance(pIndex, pPlaceholder->pEdge, pNewVector->pEdge);
@@ -1361,7 +1408,15 @@ static int diskAnnReplaceEdgeIdx(
       nodeToEdge = diskAnnVectorDistance(pIndex, pPlaceholder->pEdge, &edgeVector);
     }
 
-    edgeToNew = diskAnnVectorDistance(pIndex, &edgeVector, pNewVector->pEdge);
+    if( bNewSums ){
+      edgeToNew = vectorF8DistanceL2Pre(
+        pNewVector->pEdge, &edgeVector,
+        nNewSum, nNewSumSq,
+        nodeBinEdgeSumSq(pIndex, pNodeBlob, i)
+      );
+    }else{
+      edgeToNew = diskAnnVectorDistance(pIndex, &edgeVector, pNewVector->pEdge);
+    }
     if( nodeToNew > pIndex->pruningAlpha * edgeToNew ){
       return -1;
     }
@@ -1533,7 +1588,19 @@ static int diskAnnSearchInternal(DiskAnnIndex *pIndex, DiskAnnSearchCtx *pCtx, u
         continue;
       }
 
-      edgeDistance = diskAnnVectorDistance(pIndex, pCtx->query.pEdge, &edgeVector);
+      /* The hot one: every visited node runs this over all of its edges.
+      ** Both sides of the expansion are already known here - the query's sums
+      ** from the context, the edge's square sum from its metadata - so the
+      ** loop inside is down to a product and a sum. */
+      if( pCtx->bQuerySums ){
+        edgeDistance = vectorF8DistanceL2Pre(
+          pCtx->query.pEdge, &edgeVector,
+          pCtx->nQuerySum, pCtx->nQuerySumSq,
+          nodeBinEdgeSumSq(pIndex, pCandidateBlob, i)
+        );
+      }else{
+        edgeDistance = diskAnnVectorDistance(pIndex, pCtx->query.pEdge, &edgeVector);
+      }
       iInsert = diskAnnSearchCtxShouldAddCandidate(pIndex, pCtx, edgeDistance);
       if( iInsert < 0 ){
         continue;

@@ -169,6 +169,73 @@ float vectorF8DistanceL2(const Vector *v1, const Vector *v2){
   return (float)sqrt(sum);
 }
 
+/*
+** Sum and sum-of-squares of the quantized components.  Both belong to one
+** vector alone, so a caller holding a vector still - the query for the length
+** of a search, an edge copy for the length of its life - can lift them out of
+** the distance function entirely.
+*/
+void vectorF8Sums(const Vector *pVec, u32 *pSum, u32 *pSumSq){
+  int i;
+  u32 sum = 0, sumSq = 0;
+  u8 *data = pVec->data;
+
+  assert( pVec->type == VECTOR_TYPE_FLOAT8 );
+
+  for(i = 0; i < pVec->dims; i++){
+    sum += data[i];
+    sumSq += data[i]*data[i];
+  }
+  *pSum = sum;
+  *pSumSq = sumSq;
+}
+
+/*
+** L2 for a caller that already knows v1's two sums, and may know v2's sum of
+** squares.  Pass sumSq2 = 0 when it is not available: a vector whose squares
+** really do sum to zero is all zeroes, and recomputing it gives zero again,
+** so the sentinel costs nothing but a loop that was going to run anyway.
+**
+** With both sides known the loop carries one product and one sum - the shape
+** an int8 dot-product instruction is built for.
+*/
+float vectorF8DistanceL2Pre(const Vector *v1, const Vector *v2, u32 sum1, u32 sumSq1, u32 sumSq2){
+  int i;
+  float alpha1, shift1, alpha2, shift2;
+  double shift, sum;
+  u32 sum2 = 0, doti = 0;
+  u8 *data1 = v1->data, *data2 = v2->data;
+
+  assert( v1->dims == v2->dims );
+  assert( v1->type == VECTOR_TYPE_FLOAT8 );
+  assert( v2->type == VECTOR_TYPE_FLOAT8 );
+
+  vectorF8GetParameters(v1->data, v1->dims, &alpha1, &shift1);
+  vectorF8GetParameters(v2->data, v2->dims, &alpha2, &shift2);
+
+  if( sumSq2 != 0 ){
+    for(i = 0; i < v1->dims; i++){
+      sum2 += data2[i];
+      doti += data1[i]*data2[i];
+    }
+  }else{
+    for(i = 0; i < v1->dims; i++){
+      sum2 += data2[i];
+      sumSq2 += data2[i]*data2[i];
+      doti += data1[i]*data2[i];
+    }
+  }
+
+  shift = (double)shift1 - (double)shift2;
+  sum = (double)alpha1 * alpha1 * sumSq1 + (double)alpha2 * alpha2 * sumSq2 - 2.0 * alpha1 * alpha2 * doti
+      + 2.0 * shift * alpha1 * sum1 - 2.0 * shift * alpha2 * sum2 + shift * shift * v1->dims;
+
+  if( sum < 0 ){
+    sum = 0;
+  }
+  return (float)sqrt(sum);
+}
+
 void vectorF8DeserializeFromBlob(
   Vector *pVector,
   const unsigned char *pBlob,

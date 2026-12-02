@@ -134,6 +134,15 @@ float vectorFB16DistanceL2(const Vector *, const Vector *);
 float vectorF32DistanceL2 (const Vector *, const Vector *);
 double vectorF64DistanceL2(const Vector *, const Vector *);
 
+/*
+ * Sum and sum-of-squares of a f8 vector's quantized components, and the L2
+ * that takes them already computed.  They depend on one vector each, so the
+ * query's pair is hoisted out of a search and an edge's square sum is kept
+ * next to the edge; see vectorfloat8.c.
+*/
+void vectorF8Sums(const Vector *, u32 *, u32 *);
+float vectorF8DistanceL2Pre(const Vector *, const Vector *, u32, u32, u32);
+
 /* 
  * Serializes vector to the sqlite_blob in little-endian format according to the IEEE-754 standard
  * LibSQL can append one trailing byte in the end of final blob. This byte will be later used to determine type of the blob
