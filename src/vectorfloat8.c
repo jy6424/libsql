@@ -125,7 +125,8 @@ float vectorF8DistanceCos(const Vector *v1, const Vector *v2){
 float vectorF8DistanceL2(const Vector *v1, const Vector *v2){
   int i;
   float alpha1, shift1, alpha2, shift2;
-  float sum = 0;
+  double shift, sum;
+  u32 sum1 = 0, sum2 = 0, sumsq1 = 0, sumsq2 = 0, doti = 0;
   u8 *data1 = v1->data, *data2 = v2->data;
 
   assert( v1->dims == v2->dims );
@@ -135,11 +136,37 @@ float vectorF8DistanceL2(const Vector *v1, const Vector *v2){
   vectorF8GetParameters(v1->data, v1->dims, &alpha1, &shift1);
   vectorF8GetParameters(v2->data, v2->dims, &alpha2, &shift2);
 
+  /*
+   * (A1x + S1) - (A2y + S2) = A1x - A2y + S, when S = S1 - S2, so the squared
+   * sum expands to
+   *   A1^2 sumsq1 + A2^2 sumsq2 - 2 A1A2 doti + 2 S A1 sum1 - 2 S A2 sum2 + n S^2
+   * -> the same five integer sums 'DistanceCos' above already maintains.
+   * Holding alpha and shift out of the loop is what matters: the loop then
+   * carries no floating point, so the accumulators stop depending on each
+   * other and the compiler is free to reassociate and vectorize them.
+  */
   for(i = 0; i < v1->dims; i++){
-    float d = (alpha1 * data1[i] + shift1) - (alpha2 * data2[i] + shift2);
-    sum += d*d;
+    sum1 += data1[i];
+    sum2 += data2[i];
+    sumsq1 += data1[i]*data1[i];
+    sumsq2 += data2[i]*data2[i];
+    doti += data1[i]*data2[i];
   }
-  return sqrt(sum);
+
+  /* The six terms are large and nearly cancel for close vectors, so they are
+  ** combined in double: in float two identical vectors come out 5e-3 apart
+  ** instead of 0.  It costs nothing measurable - this runs once per call,
+  ** outside the loop. */
+  shift = (double)shift1 - (double)shift2;
+  sum = (double)alpha1 * alpha1 * sumsq1 + (double)alpha2 * alpha2 * sumsq2 - 2.0 * alpha1 * alpha2 * doti
+      + 2.0 * shift * alpha1 * sum1 - 2.0 * shift * alpha2 * sum2 + shift * shift * v1->dims;
+
+  /* Unlike the accumulate-the-squares form this one subtracts, so two nearly
+  ** equal vectors can still cancel to a small negative and hand sqrt() a NaN. */
+  if( sum < 0 ){
+    sum = 0;
+  }
+  return (float)sqrt(sum);
 }
 
 void vectorF8DeserializeFromBlob(

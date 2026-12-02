@@ -912,6 +912,11 @@ static void vectorConvertToF8(const Vector *pFrom, Vector *pTo){
   int i;
   u8 *dst;
   float alpha, shift;
+  /* Dividing by alpha inside the loop costs a ~15 cycle divide per dimension;
+  ** alpha does not change, so the reciprocal is taken once.  A constant
+  ** vector gives alpha==0 and so invAlpha==inf, which multiplies the (zero)
+  ** residual to the same NaN the division produced. */
+  float invAlpha;
   float minF = 0, maxF = 0;
 
   float *srcF32;
@@ -931,8 +936,9 @@ static void vectorConvertToF8(const Vector *pFrom, Vector *pTo){
     }
     shift = minF;
     alpha = (maxF - minF) / 255;
+    invAlpha = 1.0f / alpha;
     for(i = 0; i < pFrom->dims; i++){
-      dst[i] = clip((srcF32[i] - shift) / alpha, 0, 255);
+      dst[i] = clip((srcF32[i] - shift) * invAlpha, 0, 255);
     }
   }else if( pFrom->type == VECTOR_TYPE_FLOAT64 ){
     srcF64 = pFrom->data;
@@ -941,8 +947,9 @@ static void vectorConvertToF8(const Vector *pFrom, Vector *pTo){
     }
     shift = minF;
     alpha = (maxF - minF) / 255;
+    invAlpha = 1.0f / alpha;
     for(i = 0; i < pFrom->dims; i++){
-      dst[i] = clip((srcF64[i] - shift) / alpha, 0, 255);
+      dst[i] = clip((srcF64[i] - shift) * invAlpha, 0, 255);
     }
   }else if( pFrom->type == VECTOR_TYPE_FLOAT1BIT ){
     src1Bit = pFrom->data;
@@ -951,8 +958,9 @@ static void vectorConvertToF8(const Vector *pFrom, Vector *pTo){
     }
     shift = minF;
     alpha = (maxF - minF) / 255;
+    invAlpha = 1.0f / alpha;
     for(i = 0; i < pFrom->dims; i++){
-      dst[i] = clip(((((src1Bit[i / 8] >> (i & 7)) & 1) ? +1 : -1) - shift) / alpha, 0, 255);
+      dst[i] = clip(((((src1Bit[i / 8] >> (i & 7)) & 1) ? +1 : -1) - shift) * invAlpha, 0, 255);
     }
   }else if( pFrom->type == VECTOR_TYPE_FLOAT16 ){
     srcU16 = pFrom->data;
@@ -961,8 +969,9 @@ static void vectorConvertToF8(const Vector *pFrom, Vector *pTo){
     }
     shift = minF;
     alpha = (maxF - minF) / 255;
+    invAlpha = 1.0f / alpha;
     for(i = 0; i < pFrom->dims; i++){
-      dst[i] = clip((vectorF16ToFloat(srcU16[i]) - shift) / alpha, 0, 255);
+      dst[i] = clip((vectorF16ToFloat(srcU16[i]) - shift) * invAlpha, 0, 255);
     }
   }else if( pFrom->type == VECTOR_TYPE_FLOATB16 ){
     srcU16 = pFrom->data;
@@ -971,8 +980,9 @@ static void vectorConvertToF8(const Vector *pFrom, Vector *pTo){
     }
     shift = minF;
     alpha = (maxF - minF) / 255;
+    invAlpha = 1.0f / alpha;
     for(i = 0; i < pFrom->dims; i++){
-      dst[i] = clip((vectorFB16ToFloat(srcU16[i]) - shift) / alpha, 0, 255);
+      dst[i] = clip((vectorFB16ToFloat(srcU16[i]) - shift) * invAlpha, 0, 255);
     }
   }else{
     assert( 0 );
