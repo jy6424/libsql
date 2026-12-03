@@ -5281,7 +5281,10 @@ static int copyPayload(
     ** reaches the log as that part rather than the whole page.  See the
     ** PagerDelta comment in pager.c. */
     int iOff = (int)((u8*)pPayload - (u8*)sqlite3PagerGetData(pDbPage));
-    int rc = sqlite3PagerWriteRange(pDbPage, iOff, nByte);
+    /* The bytes go with the declaration so that the pager has the option of
+    ** holding them instead of dirtying the page - see PagerDeltaTable in
+    ** pager.c.  The copy below happens either way. */
+    int rc = sqlite3PagerWriteRangeData(pDbPage, iOff, nByte, pBuf);
     if( rc!=SQLITE_OK ){
       return rc;
     }

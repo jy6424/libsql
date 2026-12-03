@@ -38,6 +38,20 @@ struct libsql_pghdr {
   ** a range, and replay must treat the page as having this much reserved so
   ** the btree routines see the same usable size the writer did. */
   unsigned char plogReserve;
+  /* True when this page's content was filled from the database file or the
+  ** WAL, rather than zeroed because the page is new or was fetched with
+  ** PAGER_GET_NOCONTENT.  A declared range may only be diverted into the
+  ** delta table on a page for which this holds: the table keeps the changed
+  ** bytes and nothing else, so the rest of the page has to be recoverable by
+  ** reading it, and a zeroed page is not what a later read would return.
+  ** See PagerDeltaTable in pager.c. */
+  unsigned char pdeltaOnDisk;
+  /* Set while this page is on a frame list only to carry a delta record:
+  ** the ranges declared on it are to be logged for durability, but the frame
+  ** is not a page version.  It is not indexed, not chained, and never
+  ** applied by the checkpoint.  See PagerDeltaTable in pager.c and
+  ** PLOG_PT_DELTA in plog.c. */
+  unsigned char plogNoIndex;
   unsigned short plogNOp;        /* Operation records held for this page */
   unsigned short plogRange[2*8]; /* {offset, length} pairs */
   /* Head and tail of this page's operation records, as offsets into the

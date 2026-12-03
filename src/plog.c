@@ -619,6 +619,11 @@ static struct PlogWriteStat {
   ** counters say how often each case comes up. */
   u64 nRepeat;                /* Frames for a page already in the log */
   u64 nDelta;                 /* Frames that carried ranges, not a page */
+  u64 nCall;                  /* plogFrames() calls, commits and spills both */
+  u64 nBufFill;               /* Flushes forced by the buffer filling up */
+  u64 nBufFlush;              /* Writes the log buffer made; one per frame set
+                              ** is the point of having it - see
+                              ** plogWriterFlush() */
   u64 nOpFrame;               /* Of those, frames that also carried ops */
   u64 nOpRec;                 /* Operation records in them */
   u64 nUnrooted;              /* Whole because the page left the file behind */
@@ -635,7 +640,9 @@ static void plogWriteReport(void){
   fprintf(stderr,
     "plog-wrote: frames=%llu (%.1fMB)  %.0fB/frame  commits=%llu\n"
     "            delta=%llu (%.1f%%)  whole-page=%llu  repeat-in-cycle=%llu\n"
-    "            op-frames=%llu  op-records=%llu  unrooted=%llu\n",
+    "            op-frames=%llu  op-records=%llu  unrooted=%llu\n"
+    "            frame-set calls=%llu  buffer writes=%llu"
+    "  (%.2f per call, %llu from filling)\n",
     (unsigned long long)p->nFrame, p->nByte/1048576.0,
     (double)p->nByte/(double)p->nFrame,
     (unsigned long long)p->nCommit,
@@ -644,7 +651,11 @@ static void plogWriteReport(void){
     (unsigned long long)p->nRepeat,
     (unsigned long long)p->nOpFrame,
     (unsigned long long)p->nOpRec,
-    (unsigned long long)p->nUnrooted);
+    (unsigned long long)p->nUnrooted,
+    (unsigned long long)p->nCall,
+    (unsigned long long)p->nBufFlush,
+    p->nCall ? (double)p->nBufFlush/(double)p->nCall : 0.0,
+    (unsigned long long)p->nBufFill);
   fflush(stderr);
 }
 
@@ -668,6 +679,17 @@ static void plogWriteReport(void){
 #define PLOG_PT_FULL   0    /* body is the whole page, as wal.c writes it */
 #define PLOG_PT_RANGES 1    /* body is nRange x {u16 off, u16 len} then bytes */
 #define PLOG_PT_OPS    2    /* body is operation records, then a RANGES body */
+/* A delta record: the same body a PLOG_PT_RANGES frame carries, for ranges
+** the pager is holding outside their page rather than dirtying it.  What
+** differs is not the bytes but the frame's standing: it is not a page
+** version.  Nothing indexes it, so no reader finds it and the checkpoint
+** never copies it to the database; no chain links to it, so reconstructing a
+** page cannot walk through one.  It exists so that a committed transaction's
+** diverted ranges are on stable storage under the same fsync as the rest of
+** it, and recovery hands it back to the pager's delta table.
+**
+** See PagerDeltaTable in pager.c for why the ranges are held there at all. */
+#define PLOG_PT_DELTA  3
 
 /* Deltas allowed to pile up on one page before a whole page is written
 ** again.  Reading the page costs one frame header read per link, so this is
@@ -1477,7 +1499,25 @@ static void plogCleanupHash(Wal *pWal){
 ** Set an entry in the wal-index that will map database page number
 ** pPage into WAL frame iFrame.
 */
-static int plogIndexAppend(Wal *pWal, u32 iFrame, u32 iPage){
+/*
+** bNoHash says the frame is a PLOG_PT_DELTA record rather than a page
+** version: record it in aPgno[] but give it no hash slot, so no lookup by
+** page number can reach it and the checkpoint never sees it.
+**
+** The aPgno[] entry is written anyway because this array has to have no
+** holes.  A hole is not merely untidy: the idx==1 case below is what zeroes
+** a hash page before it is first used, so a frame that skipped this
+** function entirely could leave a page full of the previous log cycle's
+** entries, and the next real frame would find aPgno[] already set and take
+** the "previous writer crashed" path.
+**
+** It also means that if plogCleanupHash() ever rebuilds the hash from
+** aPgno[], a delta record is given a slot after all.  That is a safe thing
+** to degrade to rather than a correctness hole: the body is a range list
+** against the page's current version, so applying it at checkpoint lands
+** the same bytes the record was holding.
+*/
+static int plogIndexAppend(Wal *pWal, u32 iFrame, u32 iPage, int bNoHash){
   int rc;                         /* Return code */
   PlogHashLoc sLoc;                /* Wal-index hash table location */
 
@@ -1515,6 +1555,20 @@ static int plogIndexAppend(Wal *pWal, u32 iFrame, u32 iPage){
     }
 
     /* Write the aPgno[] array entry and the hash-table slot. */
+    if( bNoHash ){
+      /* Zero, not the page number.  plogCleanupHash() rebuilds the hash from
+      ** aPgno[], so a page number left here would hand this frame a slot
+      ** after all - and a reader that found a PLOG_PT_DELTA frame as a page
+      ** version would read a range list as though it were a page.  Zero is
+      ** never a real page number, so the rebuild hashes it harmlessly and
+      ** nothing can look it up.
+      **
+      ** The entry is still written rather than skipped: this function has to
+      ** be reached for every frame, because the idx==1 case above is what
+      ** zeroes a hash page before its first use. */
+      sLoc.aPgno[idx-1] = 0;
+      return SQLITE_OK;
+    }
     nCollide = idx;
     for(iKey=plogHash(iPage); sLoc.aHash[iKey]; iKey=plogNextHash(iKey)){
       if( (nCollide--)==0 ) return SQLITE_CORRUPT_BKPT;
@@ -1737,8 +1791,31 @@ static int plogIndexRecover(Wal *pWal){
                                   &nRange, &payloadType, &iPrev, &nChain,
                                   aData, nBody, aFrame);
         if( !isValid ) break;
-        rc = plogIndexAppend(pWal, iFrame, pgno);
+        /* A delta record gets no hash slot, so nothing can look it up as a
+        ** page version.  Its content goes to the pager's delta table, where
+        ** it was before the crash; records belonging to frames past the last
+        ** commit marker are taken back by xRedoDeltaDone() once the scan has
+        ** found where that marker is. */
+        rc = plogIndexAppend(pWal, iFrame, pgno,
+                             payloadType==PLOG_PT_DELTA);
         if( NEVER(rc!=SQLITE_OK) ) break;
+        if( pWal->xRedoDelta ){
+          /* The log holds every delta record of this cycle, including ones
+          ** whose page was afterwards materialized - the record is still
+          ** there, the page version that absorbed it is simply later in the
+          ** file.  Replaying them all would rebuild a table holding every
+          ** range ever diverted rather than the ones still outstanding.
+          **
+          ** So page versions are reported too, with a null body meaning
+          ** "page P now reads whole from here, forget what was outstanding
+          ** for it".  In file order that leaves exactly the records written
+          ** after the last page version for each page, which is what the
+          ** table held when the log stopped. */
+          rc = pWal->xRedoDelta(pWal->pRedoDeltaCtx, iFrame, pgno,
+                                payloadType==PLOG_PT_DELTA ? aData : 0,
+                                nRange, nBody);
+          if( rc!=SQLITE_OK ) break;
+        }
 
         /* If nTruncate is non-zero, this is a commit record. */
         if( nTruncate ){
@@ -1792,6 +1869,18 @@ static int plogIndexRecover(Wal *pWal){
   }
 
 finished:
+  /* Recovery replayed the delta records as it went, so the per-connection
+  ** scan in plogRedoDeltas() must not do it again. */
+  pWal->bDeltasLoaded = 1;
+  /* The scan above reads every frame that is whole, which is more than the
+  ** transaction log contains: frames written after the last commit marker
+  ** belong to a transaction that never committed.  The index copes with that
+  ** by leaving mxFrame at the marker, but delta records were handed over as
+  ** they were read, so the ones past it have to be taken back. */
+  if( pWal->xRedoDeltaDone ){
+    pWal->xRedoDeltaDone(pWal->pRedoDeltaCtx,
+                         rc==SQLITE_OK ? pWal->hdr.mxFrame : 0);
+  }
   if( rc==SQLITE_OK ){
     volatile PlogCkptInfo *pInfo;
     int i;
@@ -2579,7 +2668,9 @@ static int plogCheckpoint(
       assert( pInfo->nBackfill==pWal->hdr.mxFrame );
       rc = plogBusyLock(pWal, xBusy, pBusyArg, PLOG_READ_LOCK(1), PLOG_NREADER-1);
       if( rc==SQLITE_OK ){
-        if( eMode==SQLITE_CHECKPOINT_TRUNCATE ){
+        if( eMode==SQLITE_CHECKPOINT_TRUNCATE
+         && !(pWal->xHoldsLog && pWal->xHoldsLog(pWal->pRedoDeltaCtx))
+        ){
           /* IMPLEMENTATION-OF: R-44699-57140 This mode works the same way as
           ** SQLITE_CHECKPOINT_RESTART with the addition that it also
           ** truncates the log file to zero bytes just prior to a
@@ -2670,7 +2761,17 @@ static int plogWalClose(
       } else {
         rc = SQLITE_ERROR;
       }
-      if( rc==SQLITE_OK ){
+      /* Never while the pager still holds ranges whose only durable copy is
+      ** a delta record in this log.  The checkpoint above copied the page
+      ** versions, but a record is not one, so deleting or truncating the log
+      ** here would throw those ranges away - and the database does not have
+      ** them.  The log is left behind instead, and the next connection
+      ** rebuilds the table from it.  See PagerDeltaTable in pager.c. */
+      if( rc==SQLITE_OK && pWal->xHoldsLog
+       && pWal->xHoldsLog(pWal->pRedoDeltaCtx)
+      ){
+        /* leave the log alone */
+      }else if( rc==SQLITE_OK ){
         int bPersist = -1;
         sqlite3OsFileControlHint(
             pWal->pDbFd, SQLITE_FCNTL_PERSIST_WAL, &bPersist
@@ -3637,12 +3738,79 @@ static int plogBeginReadTransaction(Wal *pWal, int *pChanged){
 ** Pager layer will use this to know that its cache is stale and
 ** needs to be flushed.
 */
+
+/*
+** Hand every delta record in the log to the pager's delta table, in file
+** order, together with the page versions that supersede them.
+**
+** Recovery does this as it goes, but recovery is not where it has to happen.
+** The wal-index is shared and survives a close; the delta table is private
+** to a connection and does not.  So a connection that attaches to a log
+** whose index is perfectly good still has an empty table, and the ranges
+** outstanding in that log would be invisible to it - the database does not
+** hold them.  That is a missing-back-edges graph, not a corrupt one, which
+** is exactly how it showed up.
+**
+** Runs once per connection, on its first read transaction, when the log has
+** frames to read.
+*/
+static int plogRedoDeltas(Wal *pWal){
+  u32 iFrame;
+  u32 mxFrame = pWal->hdr.mxFrame;
+  /* pWal->szPage is only filled in by a writer or by recovery, and this runs
+  ** for a plain reader too, so take it from the index header. */
+  int szPage = (pWal->hdr.szPage&0xfe00) + ((pWal->hdr.szPage&0x0001)<<16);
+  u8 *aFrame;
+  int rc = SQLITE_OK;
+
+  if( pWal->xRedoDelta==0 || mxFrame==0 || szPage<512 ) return SQLITE_OK;
+  aFrame = sqlite3_malloc(PLOG_FRAME_HDRSIZE + szPage + 128);
+  if( aFrame==0 ) return SQLITE_NOMEM_BKPT;
+  for(iFrame=1; iFrame<=mxFrame; iFrame++){
+    i64 iOff = plogFrameOffset(pWal, iFrame);
+    u32 nFrameLen;
+    int nBody;
+    u16 nRange;
+    u32 pgno;
+    if( iOff<0 ){ rc = SQLITE_IOERR_READ; break; }
+    rc = sqlite3OsRead(pWal->pWalFd, aFrame, PLOG_FRAME_HDRSIZE, iOff);
+    if( rc!=SQLITE_OK ) break;
+    nFrameLen = sqlite3Get4byte(&aFrame[24]);
+    if( nFrameLen<PLOG_FRAME_HDRSIZE || (nFrameLen & 7)!=0 ) break;
+    pgno = sqlite3Get4byte(&aFrame[0]);
+    nRange = (u16)(aFrame[28] | (aFrame[29]<<8));
+    nBody = (int)nFrameLen - PLOG_FRAME_HDRSIZE;
+    if( aFrame[30]!=PLOG_PT_DELTA ){
+      /* A page version: whatever was outstanding for that page went into it. */
+      rc = pWal->xRedoDelta(pWal->pRedoDeltaCtx, iFrame, pgno, 0, 0, 0);
+      if( rc!=SQLITE_OK ) break;
+      continue;
+    }
+    if( nBody<=0 || nBody>szPage+128 ) break;
+    rc = sqlite3OsRead(pWal->pWalFd, &aFrame[PLOG_FRAME_HDRSIZE], nBody,
+                       iOff+PLOG_FRAME_HDRSIZE);
+    if( rc!=SQLITE_OK ) break;
+    rc = pWal->xRedoDelta(pWal->pRedoDeltaCtx, iFrame, pgno,
+                          &aFrame[PLOG_FRAME_HDRSIZE], nRange, nBody);
+    if( rc!=SQLITE_OK ) break;
+  }
+  sqlite3_free(aFrame);
+  if( rc==SQLITE_OK && pWal->xRedoDeltaDone ){
+    pWal->xRedoDeltaDone(pWal->pRedoDeltaCtx, mxFrame);
+  }
+  return rc;
+}
+
 static int plogWalBeginReadTransaction(Wal *pWal, int *pChanged){
   int rc;
   PLOG_SEH_TRY {
     rc = plogBeginReadTransaction(pWal, pChanged);
   }
   PLOG_SEH_EXCEPT( rc = walHandleException(pWal); )
+  if( rc==SQLITE_OK && pWal->bDeltasLoaded==0 && pWal->xRedoDelta ){
+    pWal->bDeltasLoaded = 1;
+    rc = plogRedoDeltas(pWal);
+  }
   return rc;
 }
 
@@ -4315,7 +4483,14 @@ static int plogRestartLog(Wal *pWal, int *pRestarted){
   if( pWal->readLock==0 ){
     volatile PlogCkptInfo *pInfo = plogCkptInfo(pWal);
     assert( pInfo->nBackfill==pWal->hdr.mxFrame );
-    if( pInfo->nBackfill>0 ){
+    /* A delta record is not a page version, so the checkpoint never copied
+    ** it and nBackfill above says nothing about it.  Restarting now would
+    ** overwrite the only durable copy of changes the database file does not
+    ** have.  Growing the log instead costs space and recovery time and
+    ** loses nothing. */
+    if( pInfo->nBackfill>0
+     && !(pWal->xHoldsLog && pWal->xHoldsLog(pWal->pRedoDeltaCtx))
+    ){
       u32 salt1;
       sqlite3_randomness(4, &salt1);
       rc = plogLockExclusive(pWal, PLOG_READ_LOCK(1), PLOG_NREADER-1);
@@ -4386,6 +4561,7 @@ static int plogWriterFlush(PlogWriter *p){
   if( p->nBuf==0 ){
     return SQLITE_OK;
   }
+  plogWriteStat.nBufFlush++;
   rc = sqlite3OsWrite(p->pFd, p->aBuf, p->nBuf, p->iBufOff);
   p->iBufOff += p->nBuf;
   p->nBuf = 0;
@@ -4424,6 +4600,7 @@ static int plogWriteToLog(
       return SQLITE_OK;
     }
     /* Too big to hold.  Drain and let it go straight out. */
+    plogWriteStat.nBufFill++;
     rc = plogWriterFlush(p);
     if( rc ) return rc;
   }else if( p->aBuf!=0 ){
@@ -4526,6 +4703,7 @@ static int plogFrames(
 
   assert( pList );
   assert( pWal->writeLock );
+  plogWriteStat.nCall++;
 
   /* If this frame set completes a transaction, then nTruncate>0.  If
   ** nTruncate==0 then this frame set does not complete the transaction. */
@@ -4680,6 +4858,25 @@ static int plogFrames(
     u32 baseFrame = 0;
     u32 iThisFrame = iFrame+1;    /* Frame number this page is about to get */
 
+    /* A delta record.  It makes no claim about which version of the page it
+    ** sits on, so it skips both the page LSN stamp and the chain below: a
+    ** record the checkpoint will never apply must not tell the database file
+    ** that it was applied, and a chain that ran through one would rebuild a
+    ** page from bytes the file is never going to receive.
+    **
+    ** The pager only ever puts a page here with declared ranges and nothing
+    ** else - a page it had to send whole has no record to make, and should
+    ** have been materialized instead. */
+    if( p->plogNoIndex ){
+      if( p->plogWhole || p->plogNRange==0 || p->plogNRange>PLOG_MAXRANGE
+       || p->plogNOp>0
+      ){
+        return SQLITE_CORRUPT_BKPT;
+      }
+      pt = PLOG_PT_DELTA;
+      goto plog_build_body;
+    }
+
     /* Read the stamp the page arrived with, then replace it with this
     ** frame's.  Reading first is what records which database version the
     ** deltas below were computed against; the pager declared the slot as a
@@ -4760,8 +4957,9 @@ static int plogFrames(
       }
     }
 plog_whole_page:
+plog_build_body:
 
-    if( pt==PLOG_PT_OPS || pt==PLOG_PT_RANGES ){
+    if( pt==PLOG_PT_OPS || pt==PLOG_PT_RANGES || pt==PLOG_PT_DELTA ){
       /* body: the operation records if any, then the range table, then the
       ** bytes of each range in turn */
       int i, n = 0;
@@ -4844,6 +5042,10 @@ plog_whole_page:
     if( rc ) return rc;
     p->flags |= PGHDR_WAL_APPEND;
 #ifdef LIBSQL_PLOG_VERIFY
+    /* A delta record is not a page version, so reading "the page as of this
+    ** frame" is not a thing that can be done with one.  Nothing reads it
+    ** that way either. */
+    if( p->plogNoIndex ) goto plog_skip_verify;
     /* The check below reads the frame back out of the file, so it has to be
     ** there.  Buffering is given up for the length of a verify build. */
     rc = plogWriterFlush(&w);
@@ -4904,6 +5106,7 @@ plog_whole_page:
         sqlite3_free(aChk);
       }
     }
+plog_skip_verify:
 #endif
     sqlite3PagerFrameWritten(p);
   }
@@ -4958,7 +5161,10 @@ plog_whole_page:
   for(p=pList; p && rc==SQLITE_OK; p=p->pDirty){
     if( (p->flags & PGHDR_WAL_APPEND)==0 ) continue;
     iFrame++;
-    rc = plogIndexAppend(pWal, iFrame, p->pgno);
+    /* A delta record took a frame number but is not a page version, so it
+    ** gets no hash slot: that is what keeps it out of plogWalFindFrame()
+    ** and out of the checkpoint's work list. */
+    rc = plogIndexAppend(pWal, iFrame, p->pgno, p->plogNoIndex);
   }
   /* wal.c indexes the extra copies of the last frame it wrote for padding.
   ** Padding is absorbed into the last frame's own length here, so there are

@@ -247,6 +247,33 @@ typedef struct sqlite3_wal {
   unsigned char *aPlogBody;           /* Scratch for assembling a frame body */
   unsigned char *aPlogWrBuf;          /* Pending log bytes; see plogWriteToLog() */
   int nPlogWrBufAlloc;                /* Bytes allocated at aPlogWrBuf */
+
+  /* Where a PLOG_PT_DELTA frame goes on the way back in.  Such a frame is
+  ** not a page version - the checkpoint never applies it and no reader looks
+  ** it up - so recovery cannot put it in the wal-index.  It belongs to the
+  ** pager's delta table, and this is how recovery reaches it.
+  **
+  ** xRedoDelta is handed one record; xRedoDeltaDone is called once at the
+  ** end with the last committed frame, because the scan reads frames past
+  ** the final commit marker and the records in those must be thrown away.
+  */
+  void *pRedoDeltaCtx;
+  int (*xRedoDelta)(void*, unsigned int iFrame, unsigned int pgno,
+                    const unsigned char *aBody, int nRange, int nBody);
+  void (*xRedoDeltaDone)(void*, unsigned int mxFrame);
+  /* True while the pager holds ranges whose only durable copy is a delta
+  ** record in this log.  Restarting the log would overwrite those records,
+  ** and the database file does not have the bytes, so the log must keep
+  ** growing until the pager has materialized them.
+  **
+  ** Needed because the usual test for "everything is in the database now",
+  ** nBackfill reaching mxFrame, is satisfied while delta records are still
+  ** live: they are not page versions, so the checkpoint passes over them
+  ** and counts them as handled. */
+  int (*xHoldsLog)(void*);
+  /* Set once the delta records in this log have been handed over; see
+  ** plogRedoDeltas(). */
+  unsigned char bDeltasLoaded;
 } sqlite3_wal;
 
 struct libsql_wal {
