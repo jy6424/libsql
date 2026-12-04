@@ -817,6 +817,7 @@ struct Pager {
   sqlite3_file *pDlogFd;      /* Open handle on the live slot, or 0 */
   int iDlogSlot;              /* Which slot that is */
   u32 nDlogGen;               /* Its generation; compaction bumps it */
+  u32 nDlogDbCnt;             /* Database change counter when last written */
   i64 nDlogByte;              /* Bytes in it */
   i64 nDlogLive;              /* Of those, belonging to entries still held */
   /* Pages that had records in the delta log and have since been written to
@@ -4479,6 +4480,7 @@ static struct PagerPdeltaStat {
   u64 nDlogForget;                  /* Cancellations they wrote */
   u64 nDlogLoad;                    /* Ranges a recovery read back from it */
   u64 nDlogDrop;                    /* Of those, cancelled by a forget */
+  u64 nDlogReset;                   /* Times a stale log was discarded */
   u64 nDlogPack;                    /* Compactions */
   u64 nDlogPackByte;                /* Bytes they rewrote */
   u64 nRehash;                      /* Times the bucket array doubled */
@@ -4511,7 +4513,7 @@ static void pagerPdeltaReport(void){
     "        log catch-up: times=%llu pages=%llu  (cap %.0f MB)\n"
     "        dlog: evac=%llu ranges=%llu forget=%llu %.1f MB  fail=%llu"
     "   loaded=%llu dropped=%llu\n"
-    "        dlog pack=%llu (%.1f MB rewritten)  rehash=%llu\n"
+    "        dlog pack=%llu (%.1f MB rewritten)  rehash=%llu reset=%llu\n"
     "        logged: pages=%llu ranges=%llu   recovered: ranges=%llu"
     " dropped=%llu (maxframe=%u mxFrame=%u)\n"
     "        overlays=%llu  close-merged=%llu  live: close=%llu redo=%llu\n"
@@ -4543,6 +4545,7 @@ static void pagerPdeltaReport(void){
     (unsigned long long)p->nDlogPack,
     (double)p->nDlogPackByte/(1024.0*1024.0),
     (unsigned long long)p->nRehash,
+    (unsigned long long)p->nDlogReset,
     (unsigned long long)p->nLogPage,
     (unsigned long long)p->nLogRange,
     (unsigned long long)p->nRedoRange,
@@ -4899,7 +4902,8 @@ static void pagerPdeltaEnforce(Pager *pPager){
 **           [8..11]  salt1 of the WAL generation this was written against
 **           [12..15] salt2
 **           [16..19] generation, bumped by each compaction
-**           [20..31] unused
+**           [20..23] the database's file change counter when last written
+**           [24..31] unused
 **
 **   record  [0..3]   page number
 **           [4..5]   ranges, or 0 for a forget
@@ -4963,6 +4967,17 @@ static void pagerPdeltaEnforce(Pager *pPager){
 ** these 8 bytes change exactly when a restart has happened and at no other
 ** time - which is the only event the delta log needs to distinguish.
 */
+/*
+** The database's file change counter, from offset 24 of its header.  Zero
+** if it cannot be read, which reads as "no claim" and lets anything pass.
+*/
+static u32 pagerDlogDbCounter(Pager *pPager){
+  u8 aCnt[4];
+  if( !isOpen(pPager->fd) ) return 0;
+  if( sqlite3OsRead(pPager->fd, aCnt, 4, 24)!=SQLITE_OK ) return 0;
+  return sqlite3Get4byte(aCnt);
+}
+
 static int pagerWalSalt(Pager *pPager, u8 *aOut){
   sqlite3_file *pFd;
   memset(aOut, 0, 8);
@@ -5068,6 +5083,15 @@ static int pagerDlogOpen(Pager *pPager){
   }
   pPager->iDlogSlot = i;
   pPager->pDlogFd = apFd[i];
+  {
+    u8 aCnt[4];
+    pPager->nDlogDbCnt = 0;
+    if( anGen[i]
+     && sqlite3OsRead(apFd[i], aCnt, 4, 20)==SQLITE_OK
+    ){
+      pPager->nDlogDbCnt = sqlite3Get4byte(aCnt);
+    }
+  }
   sqlite3OsCloseFree(apFd[1-i]);
   return 0;
 
@@ -5371,9 +5395,10 @@ static int pagerDlogEvacuate(Pager *pPager){
   ** and over half of it is dead. */
   if( pPager->nDlogByte > 4*pPager->nDlogLive + 1024*1024 ){
     if( pagerDlogCompact(pPager)==SQLITE_OK ){
-      u8 aPatch[12];
+      u8 aPatch[16];
       if( pagerWalSalt(pPager, aPatch)==SQLITE_OK ){
         sqlite3Put4byte(&aPatch[8], pPager->nDlogGen);
+        sqlite3Put4byte(&aPatch[12], pagerDlogDbCounter(pPager));
         sqlite3OsWrite(pPager->pDlogFd, aPatch, sizeof(aPatch), 8);
         sqlite3OsSync(pPager->pDlogFd, SQLITE_SYNC_NORMAL);
       }
@@ -5421,7 +5446,7 @@ static int pagerDlogEvacuate(Pager *pPager){
     /* The salt of the generation these records are being taken out of.  A
     ** recovery that still sees this salt knows the WAL never restarted and
     ** that this file can be ignored. */
-    u8 aPatch[12];
+    u8 aPatch[16];
     rc = pagerWalSalt(pPager, aPatch);
     if( rc==SQLITE_OK ){
       /* The generation goes back unchanged.  It says which slot is the live
@@ -5432,6 +5457,7 @@ static int pagerDlogEvacuate(Pager *pPager){
       ** the evacuation count, which passed the compaction's generation after
       ** a few evacuations.  One field, one meaning. */
       sqlite3Put4byte(&aPatch[8], pPager->nDlogGen);
+      sqlite3Put4byte(&aPatch[12], pagerDlogDbCounter(pPager));
       rc = sqlite3OsWrite(pPager->pDlogFd, aPatch, sizeof(aPatch), 8);
     }
   }
@@ -5468,6 +5494,17 @@ static int pagerDlogEvacuate(Pager *pPager){
 ** Ranges are given a generation of zero so that pagerPdeltaRedoDone(), which
 ** throws away anything recorded past the WAL's last commit marker, keeps
 ** them: these were committed before the file was ever written.
+**
+** Nothing here says which database the records belong to.  They are page
+** numbers and offsets, and against the wrong database they are nonsense
+** applied with confidence.  SQLite's own auxiliary files do not need an
+** answer to this because they are removed when the database is closed; this
+** one has to outlive the close, which is the whole design.  So the one case
+** that can be told apart is handled: a database file of no length is a new
+** database, and whatever the log holds belongs to a previous one.  That is
+** exactly what happened on the phone - a measurement harness replaced the
+** database and left the log, and 7.8 million ranges from the run before were
+** read into it.
 */
 static int pagerDlogLoad(Pager *pPager){
   u8 aHdr[PDELTA_DLOG_HDRSIZE];
@@ -5476,6 +5513,37 @@ static int pagerDlogLoad(Pager *pPager){
   int rc = SQLITE_OK, szRec;
 
   if( pagerDlogOpen(pPager) ) return SQLITE_OK;
+  /* Whether this log belongs to the database in front of it.  The file
+  ** change counter at offset 24 of the database header only ever goes up for
+  ** a given database, so a database whose counter is behind what the log was
+  ** last written against is not the database the log came from - it is a new
+  ** one standing where the old one was.  A database of no length says the
+  ** same thing more plainly.
+  **
+  ** It is a test for replacement, not an identity: two databases could agree
+  ** by coincidence.  SQLite has no identifier to compare, and its own
+  ** auxiliary files avoid the question by not outliving the connection,
+  ** which this one has to do.  What it does catch is the case that actually
+  ** happened - a harness replaced the database and left the log, and 7.8
+  ** million ranges from the run before were read into it. */
+  if( isOpen(pPager->fd) ){
+    i64 szDb = 0;
+    u8 aCnt[4];
+    u32 iDbCnt = 0;
+    if( sqlite3OsRead(pPager->fd, aCnt, 4, 24)==SQLITE_OK ){
+      iDbCnt = sqlite3Get4byte(aCnt);
+    }
+    if( sqlite3OsFileSize(pPager->fd, &szDb)!=SQLITE_OK ) szDb = 0;
+    if( szDb==0 || iDbCnt < pPager->nDlogDbCnt ){
+      if( pagerDlogInitSlot(pPager, pPager->pDlogFd, pPager->nDlogGen)==SQLITE_OK ){
+        sqlite3OsTruncate(pPager->pDlogFd, PDELTA_DLOG_HDRSIZE);
+        pPager->nDlogByte = PDELTA_DLOG_HDRSIZE;
+        pPager->nDlogLive = 0;
+        pagerPdeltaStat.nDlogReset++;
+      }
+      return SQLITE_OK;
+    }
+  }
   if( sqlite3OsFileSize(pPager->pDlogFd, &sz)!=SQLITE_OK ) return SQLITE_OK;
   if( sz<PDELTA_DLOG_HDRSIZE ) return SQLITE_OK;
   if( sqlite3OsRead(pPager->pDlogFd, aHdr, sizeof(aHdr), 0)!=SQLITE_OK ){
@@ -5511,7 +5579,16 @@ static int pagerDlogLoad(Pager *pPager){
       PagerDeltaPage *pEntry = pagerPdeltaFind(pPager, pgno);
       if( pEntry ){
         pagerPdeltaStat.nDlogDrop += pEntry->nRange;
-        pEntry->nDlogUsed = 0;        /* nothing to cancel; this is the cancel */
+        /* Off the running total by hand, then zeroed so that Unlink does not
+        ** queue a cancellation for a record this file already cancels.
+        **
+        ** Zeroing it without subtracting first was a bug with a long reach:
+        ** everything a recovery read counted as live for ever, so the file
+        ** looked entirely live, so compaction's "four times what it holds"
+        ** was never true and it never ran again on that database.  On the
+        ** phone the log reached 904MB with pack=0. */
+        pPager->nDlogLive -= pEntry->nDlogUsed;
+        pEntry->nDlogUsed = 0;
         pagerPdeltaUnlink(pPager, pEntry);
       }
       continue;
