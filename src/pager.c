@@ -4389,19 +4389,30 @@ static void pagerDeltaClear(Pager *pPager){
 ** k ranges.  Nothing is avoided, only batched, and k is what the budget
 ** buys.
 **
-** Three things force it:
+** Five things force it:
 **
 **   PDELTA_MAXRANGE ranges on a page    past a page's worth of bytes there
 **                                       is nothing left to gain
 **   the memory budget                   LIBSQL_PDELTA_MB, oldest page first
-**   close                               every page held is merged into the
-**                                       database file directly
+**   the btree dirties the page           the frame it writes carries the
+**                                       ranges; see pagerPdeltaClaim()
+**   the page is freed                   the ranges describe bytes nothing
+**                                       reads any more; see pagerPdeltaForget()
+**   close                               the table is merged and the delta
+**                                       log is removed, so the database
+**                                       file alone is current again
 **
-** Phase 1, which is this code, is NOT CRASH SAFE.  A diverted range reaches
-** the device only at close.  Making it durable at commit needs a log record
-** that the checkpoint does not treat as a page version - a WAL format change
-** and recovery work both.  Until that exists LIBSQL_PDELTA is a tool for
-** measuring whether the trade above is worth building, not a mode to ship.
+** Note what is NOT on that list: neither the WAL cap nor the delta log's own
+** size materializes anything.  They move records, which is a different
+** thing, and keeping the two apart is the point of the delta log.
+**
+** Durability.  A diverted range is on stable storage at commit, in the delta
+** record the commit's frame list carries (pagerPdeltaLogList()), and it
+** survives a WAL restart in the delta log file (pagerDlogEvacuate()).  So a
+** crash loses nothing: recovery rebuilds the table from the records, the
+** database file stays behind by exactly what the table holds, and the pair
+** is current.  LIBSQL_PDELTA_NOLOG turns the records off and gives back the
+** deferral alone, with no durability - a measurement mode, not a usable one.
 */
 
 /* Ranges one page may hold.  A range is 152 bytes in the workload this is
@@ -4832,8 +4843,10 @@ static int pagerPdeltaMaterialize(Pager *pPager, Pgno pgno){
 **
 ** Oldest is the simple choice, not the best one: the page holding the most
 ** ranges is the one whose materialization buys the most per byte written.
-** Oldest is what bounds how far behind the database file falls, which is
-** what Phase 2 will need when a WAL floor depends on it.
+** Oldest is what bounds how far behind the database file falls, and it is
+** also what keeps the delta log's live set a sliding window rather than an
+** arbitrary scatter: evacuation walks this same order (pagerDlogEvacuate()),
+** so an entry's records leave the log in roughly the order they entered it.
 **
 ** This has to run at commit and nowhere else.  It calls sqlite3PagerGet()
 ** on pages the caller knows nothing about, and the only place that is safe
@@ -6005,9 +6018,10 @@ static void pagerPdeltaRollback(Pager *pPager){
 ** current except for what the table still holds.  Merge it in directly:
 ** read each page, lay its ranges over it, write it back.
 **
-** This is where Phase 1's lack of durability is paid for.  A crash before
-** this point loses every range the table held; there is no log record to
-** recover them from yet.
+** This runs only under LIBSQL_PDELTA_NOLOG, where there are no records and
+** therefore no other way to get the ranges onto the device - and where a
+** crash before this point loses every one of them.  With records it is
+** skipped; see the comment on the early return below.
 */
 static void pagerPdeltaFlushToDb(Pager *pPager, int bCheckpointed){
   PagerDeltaPage *pEntry;
@@ -6028,8 +6042,8 @@ static void pagerPdeltaFlushToDb(Pager *pPager, int bCheckpointed){
   ** freed and reused since.  The pager knows that and this does not: it
   ** stamped old bytes into pages the database had repurposed, which is what
   ** "Page N: never used" in integrity_check was.  Without records there is
-  ** no alternative - that is Phase 1, and LIBSQL_PDELTA_NOLOG selects it -
-  ** but with them, not doing this is both simpler and correct. */
+  ** no alternative - LIBSQL_PDELTA_NOLOG selects exactly that - but with
+  ** them, not doing this is both simpler and correct. */
   if( !pagerPdeltaNoLog ) return;
   aBuf = (u8*)sqlite3_malloc(pPager->pageSize);
   if( aBuf==0 ) return;
@@ -6077,8 +6091,8 @@ static int pagerPdeltaLogList(Pager *pPager, PgHdr **ppList){
   *ppList = 0;
   if( pPager->apPdelta==0 ) return SQLITE_OK;
   /* LIBSQL_PDELTA_NOLOG turns the records off, leaving the table as a pure
-  ** deferral of page writes with no durability - which is what Phase 1 was.
-  ** Only useful for telling the two apart while measuring. */
+  ** deferral of page writes with no durability.  Only useful for telling the
+  ** deferral's saving apart from the records' cost while measuring. */
   if( pagerPdeltaNoLog ) return SQLITE_OK;
   if( pPager->iPdeltaGen!=pPager->iDeltaGen ) return SQLITE_OK;
   if( pPager->pPdeltaGen==0 ) return SQLITE_OK;
