@@ -4461,6 +4461,9 @@ static struct PagerPdeltaStat {
   u64 nDivert;                      /* Ranges diverted */
   u64 nDivertByte;                  /* Bytes of them */
   u64 nRefuse;                      /* Ranges that could not be diverted */
+  u64 nRefNew;                      /* Of those: the page has never been read */
+  u64 nRefDirty;                    /* Of those: the page is already dirty */
+  u64 nRefOther;                    /* Of those: everything else */
   u64 nMatPage;                     /* Pages materialized */
   u64 nMatRange;                    /* Ranges that went with them */
   u64 nMatCap;                      /* Materialized by the per-page cap */
@@ -4494,9 +4497,15 @@ static struct PagerPdeltaStat {
 
 static void pagerPdeltaReport(void){
   struct PagerPdeltaStat *p = &pagerPdeltaStat;
+  /* Stdout, not stderr.  These numbers are the point of the runs they come
+  ** from, and three measurements on the phone came back without them
+  ** because the harness in between does not carry stderr across adb.  A
+  ** diagnostic nobody receives is not a diagnostic. */
+  FILE *out = stdout;
   if( p->nDivert==0 && p->nRefuse==0 && p->nDlogLoad==0 ) return;
-  fprintf(stderr,
-    "pdelta: diverted=%llu (%llu bytes, %.0f avg)  refused=%llu\n"
+  fprintf(out,
+    "pdelta: diverted=%llu (%llu bytes, %.0f avg)  refused=%llu"
+    " (new=%llu dirty=%llu other=%llu)\n"
     "        materialized: pages=%llu ranges=%llu (%.1f per page)"
     "  cap=%llu budget=%llu dirty=%llu forget=%llu\n"
     "        log catch-up: times=%llu pages=%llu  (cap %.0f MB)\n"
@@ -4511,6 +4520,9 @@ static void pagerPdeltaReport(void){
     (unsigned long long)p->nDivertByte,
     p->nDivert ? (double)p->nDivertByte/(double)p->nDivert : 0.0,
     (unsigned long long)p->nRefuse,
+    (unsigned long long)p->nRefNew,
+    (unsigned long long)p->nRefDirty,
+    (unsigned long long)p->nRefOther,
     (unsigned long long)p->nMatPage,
     (unsigned long long)p->nMatRange,
     p->nMatPage ? (double)p->nMatRange/(double)p->nMatPage : 0.0,
@@ -4542,7 +4554,7 @@ static void pagerPdeltaReport(void){
     (unsigned long long)p->nLiveRedo,
     (double)p->szPeak/(1024.0*1024.0),
     (double)pagerPdeltaBudget/(1024.0*1024.0));
-  fflush(stderr);
+  fflush(out);
 }
 
 /*
@@ -6270,6 +6282,26 @@ static int pagerWalFrames(
   if( rc==SQLITE_OK && pPager->pBackup ){
     for(p=pList; p; p=p->pDirty){
       sqlite3BackupUpdate(pPager->pBackup, p->pgno, (u8 *)p->pData);
+    }
+  }
+  if( rc==SQLITE_OK && isCommit ){
+    /* These pages now have a committed frame, so reading them returns what
+    ** they hold and a later change to part of one can be diverted into the
+    ** delta table instead of dirtying it.
+    **
+    ** Without this the flag was only ever set by readDbPage(), so a page
+    ** created and then kept in the cache never became divertable no matter
+    ** how long it lived or how often it changed - every later edge update on
+    ** it dirtied the page and cost a page write.  That is what made a new
+    ** node page behave differently from any other, and it is not a property
+    ** of new pages but of pages that happen not to have been read back yet.
+    ** Measured here: 78% of all refusals.
+    **
+    ** Only on a commit.  A frame written by a cache spill belongs to a
+    ** transaction that may still roll back, and then the page goes back to
+    ** having nothing behind it. */
+    for(p=pList; p; p=p->pDirty){
+      if( !p->plogNoIndex ) p->pdeltaOnDisk = 1;
     }
   }
 
@@ -9499,7 +9531,20 @@ int sqlite3PagerWriteRangeData(
       return SQLITE_OK;
     }
   }
-  if( pagerPdeltaState==1 ) pagerPdeltaStat.nRefuse++;
+  if( pagerPdeltaState==1 ){
+    pagerPdeltaStat.nRefuse++;
+    /* Which guard sent it down the ordinary path.  The first of these is the
+    ** one that makes a brand new page behave differently from any other, and
+    ** knowing how much traffic it carries is what says whether that is worth
+    ** removing. */
+    if( !pPg->pdeltaOnDisk ){
+      pagerPdeltaStat.nRefNew++;
+    }else if( pPg->flags & (PGHDR_DIRTY|PGHDR_WRITEABLE) ){
+      pagerPdeltaStat.nRefDirty++;
+    }else{
+      pagerPdeltaStat.nRefOther++;
+    }
+  }
 #endif
   return sqlite3PagerWriteRange(pPg, iOff, nByte);
 }
