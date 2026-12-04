@@ -166,6 +166,8 @@ int sqlite3PagerWrite(DbPage*);
 int sqlite3PagerWriteDelta(DbPage*);
 int sqlite3PagerWriteRange(DbPage*, int, int);
 int sqlite3PagerWriteRangeData(DbPage*, int, int, const void*);
+int sqlite3PagerPdeltaPending(Pager*);
+int sqlite3PagerPdeltaFlush(Pager*);
 int sqlite3PagerWriteOp(DbPage*, const unsigned char*, int);
 int sqlite3PagerPlogOps(Pager*);
 int sqlite3PagerWriteWhole(DbPage*);

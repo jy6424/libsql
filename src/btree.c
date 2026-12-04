@@ -3174,6 +3174,25 @@ int sqlite3BtreeClose(Btree *p){
   ** this handle.
   */
   sqlite3BtreeRollback(p, SQLITE_OK, 0);
+
+  /* Write out whatever the delta table is still holding, so the database is
+  ** whole on its own and the delta log can be removed with the WAL.  Here
+  ** rather than in the pager's close because materializing goes through the
+  ** ordinary write path and wants a transaction, and this is the last point
+  ** at which one can be had.  Failing is not an error: the log is then kept,
+  ** which is what used to happen always. */
+  if( sqlite3PagerPdeltaPending(pBt->pPager)
+   && (pBt->btsFlags & BTS_READ_ONLY)==0
+   && p->db->mallocFailed==0
+  ){
+    if( sqlite3BtreeBeginTrans(p, 1, 0)==SQLITE_OK ){
+      if( sqlite3PagerPdeltaFlush(pBt->pPager)!=SQLITE_OK ){
+        sqlite3BtreeRollback(p, SQLITE_OK, 0);
+      }else{
+        sqlite3BtreeCommit(p);
+      }
+    }
+  }
   sqlite3BtreeLeave(p);
 
   /* If there are still other outstanding references to the shared-btree

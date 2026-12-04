@@ -4481,6 +4481,7 @@ static struct PagerPdeltaStat {
   u64 nDlogLoad;                    /* Ranges a recovery read back from it */
   u64 nDlogDrop;                    /* Of those, cancelled by a forget */
   u64 nDlogReset;                   /* Times a stale log was discarded */
+  u64 nDlogGone;                    /* Times it was removed at close */
   u64 nDlogPack;                    /* Compactions */
   u64 nDlogPackByte;                /* Bytes they rewrote */
   u64 nRehash;                      /* Times the bucket array doubled */
@@ -4499,11 +4500,13 @@ static struct PagerPdeltaStat {
 
 static void pagerPdeltaReport(void){
   struct PagerPdeltaStat *p = &pagerPdeltaStat;
-  /* Stdout, not stderr.  These numbers are the point of the runs they come
-  ** from, and three measurements on the phone came back without them
-  ** because the harness in between does not carry stderr across adb.  A
-  ** diagnostic nobody receives is not a diagnostic. */
-  FILE *out = stdout;
+  /* Stderr by default, stdout when asked.  These numbers are the point of
+  ** the runs they come from, and three measurements on the phone came back
+  ** without them because the harness in between does not carry stderr
+  ** across adb - but on stdout unconditionally they land in the middle of
+  ** query results, which is worse.  LIBSQL_PDELTA_STDOUT=1 picks. */
+  const char *zOut = getenv("LIBSQL_PDELTA_STDOUT");
+  FILE *out = (zOut && zOut[0] && zOut[0]!='0') ? stdout : stderr;
   if( p->nDivert==0 && p->nRefuse==0 && p->nDlogLoad==0 ) return;
   fprintf(out,
     "pdelta: diverted=%llu (%llu bytes, %.0f avg)  refused=%llu"
@@ -5196,6 +5199,38 @@ static int pagerDlogForgetFlush(Pager *pPager, u8 *aBuf, int szBuf, int *pnBuf){
 }
 
 /*
+** Lay one record out at p: the header, the range table, then the bytes.
+** p must have room for nRec.
+*/
+static void pagerDlogBuild(
+  PagerDeltaPage *pEntry,
+  int nTo,                          /* Ranges up to here go in */
+  int nRange,                       /* How many that is */
+  int nByte,                        /* Bytes of content they carry */
+  int nRec,                         /* Total size of the record */
+  u8 *p
+){
+  int i, iAt = PDELTA_DLOG_RECHDR + 4*nRange;
+  int n = 0;
+  sqlite3Put4byte(p, pEntry->pgno);
+  p[4] = (u8)(nRange & 0xff);  p[5] = (u8)(nRange>>8);
+  p[6] = (u8)(nByte & 0xff);   p[7] = (u8)(nByte>>8);
+  for(i=pEntry->nSaved; i<nTo; i++){
+    u8 *q = p + PDELTA_DLOG_RECHDR + 4*n;
+    q[0] = (u8)(pEntry->aRange[i].iOff & 0xff);
+    q[1] = (u8)(pEntry->aRange[i].iOff>>8);
+    q[2] = (u8)(pEntry->aRange[i].nByte & 0xff);
+    q[3] = (u8)(pEntry->aRange[i].nByte>>8);
+    memcpy(p + iAt, pEntry->aBuf + pEntry->aRange[i].iPos,
+           pEntry->aRange[i].nByte);
+    iAt += pEntry->aRange[i].nByte;
+    n++;
+  }
+  sqlite3Put4byte(p+8, pagerDlogCksum(p+PDELTA_DLOG_RECHDR,
+                                      nRec-PDELTA_DLOG_RECHDR));
+}
+
+/*
 ** Append the ranges pEntry holds that are not in the delta log yet.
 ** Buffered by the caller: aBuf/pnBuf accumulate records so a sweep of the
 ** table costs one write per bufferful rather than one per page.
@@ -5224,8 +5259,7 @@ static int pagerDlogAppend(
   int szBuf,
   int *pnBuf
 ){
-  int i, nRange = 0, nByte = 0, nRec, iAt, nTo;
-  u8 *p;
+  int i, nRange = 0, nByte = 0, nRec, nTo;
 
   /* Up to the first range this transaction declared.  They are appended in
   ** order, so that is the whole tail. */
@@ -5238,32 +5272,47 @@ static int pagerDlogAppend(
   }
   if( nRange==0 ) return SQLITE_OK;
   nRec = PDELTA_DLOG_RECHDR + 4*nRange + nByte;
-  if( nRec>szBuf ) return SQLITE_OK;       /* cannot happen; see the cap */
+  if( nRec>szBuf ){
+    /* Bigger than the caller's buffer.  Take one of its own size rather than
+    ** give up on it: this used to return success without writing anything,
+    ** on the grounds that the per-page cap keeps an entry under a page's
+    ** worth - which replay does not obey, because it has to accept whatever
+    ** the log holds.  An entry grown that way was dropped in silence, and
+    ** the evacuation that dropped it went on to say the log was covered. */
+    u8 *aBig = (u8*)sqlite3_malloc(nRec);
+    int rc;
+    if( aBig==0 ) return SQLITE_NOMEM_BKPT;
+    pagerDlogBuild(pEntry, nTo, nRange, nByte, nRec, aBig);
+    rc = SQLITE_OK;
+    {
+      if( *pnBuf>0 ){
+        rc = sqlite3OsWrite(pPager->pDlogFd, aBuf, *pnBuf, pPager->nDlogByte);
+        if( rc==SQLITE_OK ){
+          pPager->nDlogByte += *pnBuf;
+          *pnBuf = 0;
+        }
+      }
+    }
+    if( rc==SQLITE_OK ){
+      rc = sqlite3OsWrite(pPager->pDlogFd, aBig, nRec, pPager->nDlogByte);
+    }
+    sqlite3_free(aBig);
+    if( rc!=SQLITE_OK ) return rc;
+    pPager->nDlogByte += nRec;
+    pEntry->nSaved = (u16)nTo;
+    pEntry->nDlogUsed += nRec;
+    pPager->nDlogLive += nRec;
+    pagerPdeltaStat.nDlogRange += nRange;
+    pagerPdeltaStat.nDlogByte += nRec;
+    return SQLITE_OK;
+  }
   if( *pnBuf + nRec > szBuf ){
     int rc = sqlite3OsWrite(pPager->pDlogFd, aBuf, *pnBuf, pPager->nDlogByte);
     if( rc!=SQLITE_OK ) return rc;
     pPager->nDlogByte += *pnBuf;
     *pnBuf = 0;
   }
-  p = aBuf + *pnBuf;
-  sqlite3Put4byte(p, pEntry->pgno);
-  p[4] = (u8)(nRange & 0xff);  p[5] = (u8)(nRange>>8);
-  p[6] = (u8)(nByte & 0xff);   p[7] = (u8)(nByte>>8);
-  iAt = PDELTA_DLOG_RECHDR + 4*nRange;
-  nRange = 0;
-  for(i=pEntry->nSaved; i<nTo; i++){
-    u8 *q = aBuf + *pnBuf + PDELTA_DLOG_RECHDR + 4*nRange;
-    q[0] = (u8)(pEntry->aRange[i].iOff & 0xff);
-    q[1] = (u8)(pEntry->aRange[i].iOff>>8);
-    q[2] = (u8)(pEntry->aRange[i].nByte & 0xff);
-    q[3] = (u8)(pEntry->aRange[i].nByte>>8);
-    memcpy(aBuf + *pnBuf + iAt, pEntry->aBuf + pEntry->aRange[i].iPos,
-           pEntry->aRange[i].nByte);
-    iAt += pEntry->aRange[i].nByte;
-    nRange++;
-  }
-  sqlite3Put4byte(p+8, pagerDlogCksum(p+PDELTA_DLOG_RECHDR,
-                                      nRec-PDELTA_DLOG_RECHDR));
+  pagerDlogBuild(pEntry, nTo, nRange, nByte, nRec, aBuf + *pnBuf);
   *pnBuf += nRec;
   pEntry->nSaved = (u16)nTo;      /* not nRange: the tail was left out */
   pEntry->nDlogUsed += nRec;
@@ -5364,6 +5413,10 @@ static int pagerDlogCompact(Pager *pPager){
       pagerPdeltaStat.nDlogFail++;
       return rc;
     }
+    /* The slot just left keeps its size on disk until the next compaction
+    ** overwrites it, so the two together are what the database costs.  Give
+    ** it back now; the new one is synced and is the one that counts. */
+    sqlite3OsTruncate(pOld, 0);
     sqlite3OsCloseFree(pOld);
   }
   sqlite3_free(aBuf);
@@ -6241,9 +6294,79 @@ static int pagerPdeltaHoldsLog(void *pCtx){
   return pPager->nPdeltaPage>0;
 }
 
+/*
+** True when the table is holding ranges the database file does not have, so
+** that the caller knows there is something to flush before closing.
+*/
+int sqlite3PagerPdeltaPending(Pager *pPager){
+#ifndef SQLITE_OMIT_WAL
+  return pagerPdeltaEnabled() && pPager->nPdeltaPage>0;
+#else
+  return 0;
+#endif
+}
+
+/*
+** Write everything the table holds for real.  Must be called inside a write
+** transaction, which is why this is reached from sqlite3BtreeClose() rather
+** than from the pager's own close: materializing wants the ordinary write
+** path, and by the time the pager is closing there is no transaction left to
+** use it in.
+**
+** What this is for is the file the delta log leaves behind.  The log holds
+** the only copy of ranges the database does not have, so it cannot simply be
+** removed at close - a database copied without it is a database missing
+** committed changes, which is a real thing to ask of whoever backs it up.
+** Writing those ranges out first makes the database whole, and then the log
+** has nothing to hold and goes the way the WAL does.
+**
+** It costs one page write per page still held: at a 16MB budget and sixteen
+** ranges to a page, about four thousand pages.
+*/
+int sqlite3PagerPdeltaFlush(Pager *pPager){
+#ifndef SQLITE_OMIT_WAL
+  int rc = SQLITE_OK;
+  if( !pagerPdeltaEnabled() ) return SQLITE_OK;
+  while( rc==SQLITE_OK && pPager->pPdeltaOld ){
+    Pgno pgno = pPager->pPdeltaOld->pgno;
+    pagerPdeltaStat.nClosePage++;
+    rc = pagerPdeltaMaterialize(pPager, pgno);
+    /* Materializing has to have taken that entry out, or this would spin. */
+    if( pPager->pPdeltaOld && pPager->pPdeltaOld->pgno==pgno ) break;
+  }
+  return rc;
+#else
+  return SQLITE_OK;
+#endif
+}
+
+/*
+** Remove both slots of the delta log.  Only correct once the table is empty:
+** then the database holds everything the log was standing in for.
+*/
+static void pagerDlogDelete(Pager *pPager){
+  int i;
+  if( pPager->pDlogFd ){
+    sqlite3OsCloseFree(pPager->pDlogFd);
+    pPager->pDlogFd = 0;
+  }
+  for(i=0; i<2; i++){
+    if( pPager->azDlog[i] ){
+      sqlite3OsDelete(pPager->pVfs, pPager->azDlog[i], 0);
+    }
+  }
+  pagerPdeltaStat.nDlogGone++;
+}
+
 static void pagerPdeltaFree(Pager *pPager){
   PagerDeltaPage *pEntry, *pNext;
   pagerPdeltaDropClaimed(pPager);
+  /* Nothing outstanding, so the log has nothing to hold.  Let it go: a
+  ** database that was closed cleanly is then one file again, and only a
+  ** crash leaves the log behind - which is how the WAL behaves too. */
+  if( pPager->nPdeltaPage==0 && !pagerPdeltaNoLog && pPager->azDlog[0] ){
+    pagerDlogDelete(pPager);
+  }
   for(pEntry=pPager->pPdeltaOld; pEntry; pEntry=pEntry->pNewer){
     pagerPdeltaStat.nLiveClose += pEntry->nRange;
   }
