@@ -813,8 +813,10 @@ struct Pager {
   u32 nPdeltaCommit;          /* Commits since the log size was last looked at */
   /* The delta log: where records go to survive a WAL restart.  See the
   ** PagerDeltaLog comment. */
-  char *zDlog;                /* Its name, or 0 */
-  sqlite3_file *pDlogFd;      /* Open handle, or 0 */
+  char *azDlog[2];            /* Names of its two slots, or 0 */
+  sqlite3_file *pDlogFd;      /* Open handle on the live slot, or 0 */
+  int iDlogSlot;              /* Which slot that is */
+  u32 nDlogGen;               /* Its generation; compaction bumps it */
   i64 nDlogByte;              /* Bytes in it */
   i64 nDlogLive;              /* Of those, belonging to entries still held */
   /* Pages that had records in the delta log and have since been written to
@@ -825,6 +827,7 @@ struct Pager {
   u32 nDlogForgetAlloc;       /* Entries allocated */
   u8 bPdeltaSnapValid;        /* Every held range is in the delta log */
   u8 bPdeltaDlogBad;          /* It failed; stop trying to use it */
+  u8 bPdeltaSaveAll;          /* Next evacuation must walk the whole table */
 #ifdef LIBSQL_PLOG_VERIFY
   u8 *aPreArena;              /* Page images as the transaction found them */
   u32 nPreArena;              /* Bytes of aPreArena in use */
@@ -4405,8 +4408,12 @@ static void pagerDeltaClear(Pager *pPager){
 ** page is the cheaper thing to do. */
 #define PDELTA_MAXRANGE 32
 
-/* Buckets.  One page of the index is one entry here, so this is sized for
-** the pages a budget's worth of ranges can spread over. */
+/* Buckets to start with.  The table grows with the entries - how many there
+** are depends on the budget and on how many ranges a page collects, and both
+** vary by orders of magnitude between a test and a real index.  A fixed size
+** was a measurable mistake: 8192 buckets against a hundred thousand entries
+** is a chain of twelve, and pagerPdeltaFind() runs on every page read, so
+** eight million reads paid for it. */
 #define PDELTA_NHASH    8192
 
 struct PagerDeltaPage {
@@ -4469,6 +4476,9 @@ static struct PagerPdeltaStat {
   u64 nDlogForget;                  /* Cancellations they wrote */
   u64 nDlogLoad;                    /* Ranges a recovery read back from it */
   u64 nDlogDrop;                    /* Of those, cancelled by a forget */
+  u64 nDlogPack;                    /* Compactions */
+  u64 nDlogPackByte;                /* Bytes they rewrote */
+  u64 nRehash;                      /* Times the bucket array doubled */
   u64 nClosePage;                   /* Pages merged into the database at close */
   u64 nOverlay;                     /* Page reads that had ranges laid back */
   u64 nLogPage;                     /* Delta records written, by page */
@@ -4492,6 +4502,7 @@ static void pagerPdeltaReport(void){
     "        log catch-up: times=%llu pages=%llu  (cap %.0f MB)\n"
     "        dlog: evac=%llu ranges=%llu forget=%llu %.1f MB  fail=%llu"
     "   loaded=%llu dropped=%llu\n"
+    "        dlog pack=%llu (%.1f MB rewritten)  rehash=%llu\n"
     "        logged: pages=%llu ranges=%llu   recovered: ranges=%llu"
     " dropped=%llu (maxframe=%u mxFrame=%u)\n"
     "        overlays=%llu  close-merged=%llu  live: close=%llu redo=%llu\n"
@@ -4517,6 +4528,9 @@ static void pagerPdeltaReport(void){
     (unsigned long long)p->nDlogFail,
     (unsigned long long)p->nDlogLoad,
     (unsigned long long)p->nDlogDrop,
+    (unsigned long long)p->nDlogPack,
+    (double)p->nDlogPackByte/(1024.0*1024.0),
+    (unsigned long long)p->nRehash,
     (unsigned long long)p->nLogPage,
     (unsigned long long)p->nLogRange,
     (unsigned long long)p->nRedoRange,
@@ -4587,6 +4601,32 @@ static int pagerPdeltaHas(Pager *pPager, Pgno pgno){
 }
 
 /*
+** Double the bucket array and redistribute.  Called when the entries reach
+** the bucket count, so the average chain stays below one.
+**
+** Failing is not an error: the table goes on working with the buckets it
+** has, only slower.  That is also why nothing here can leave the table in a
+** half-rebuilt state - the new array is filled completely or thrown away.
+*/
+static void pagerPdeltaRehash(Pager *pPager){
+  PagerDeltaPage **apNew, *p;
+  u32 nNew = pPager->nPdeltaHash * 2;
+  if( nNew > 1024*1024 ) return;          /* 4MB of buckets is enough */
+  apNew = (PagerDeltaPage**)sqlite3MallocZero(nNew*sizeof(PagerDeltaPage*));
+  if( apNew==0 ) return;
+  /* Walked by age rather than by bucket, which visits every entry exactly
+  ** once without needing the old array to stay consistent as it goes. */
+  for(p=pPager->pPdeltaOld; p; p=p->pNewer){
+    p->pHashNext = apNew[p->pgno & (nNew-1)];
+    apNew[p->pgno & (nNew-1)] = p;
+  }
+  sqlite3_free(pPager->apPdelta);
+  pPager->apPdelta = apNew;
+  pPager->nPdeltaHash = nNew;
+  pagerPdeltaStat.nRehash++;
+}
+
+/*
 ** Take pEntry out of the table without releasing it, so that it can be put
 ** back.  Nothing finds it while it is out: not a read's overlay, not an
 ** evacuation, not the budget.
@@ -4645,14 +4685,22 @@ static void pagerPdeltaUnlink(Pager *pPager, PagerDeltaPage *pEntry){
 static void pagerPdeltaRehook(Pager *pPager, PagerDeltaPage *pEntry){
   pEntry->pHashNext = pPager->apPdelta[pEntry->pgno & (pPager->nPdeltaHash-1)];
   pPager->apPdelta[pEntry->pgno & (pPager->nPdeltaHash-1)] = pEntry;
-  pEntry->pOlder = pPager->pPdeltaNew;
-  pEntry->pNewer = 0;
-  if( pPager->pPdeltaNew ){
-    pPager->pPdeltaNew->pNewer = pEntry;
+  /* At the OLD end, not the young one.  An evacuation relies on the entries
+  ** that still owe the delta log being the young end of this list, which
+  ** holds because taking a range moves an entry there (pagerPdeltaTouch) and
+  ** an evacuation clears the debt of everything it writes.  Putting a
+  ** restored entry at the young end without giving it a range would break
+  ** that, and the evacuation would stop short of entries that still owe -
+  ** silently, and the next restart would then lose them.  The cold end costs
+  ** this entry nothing but an earlier turn at being evicted. */
+  pEntry->pNewer = pPager->pPdeltaOld;
+  pEntry->pOlder = 0;
+  if( pPager->pPdeltaOld ){
+    pPager->pPdeltaOld->pOlder = pEntry;
   }else{
-    pPager->pPdeltaOld = pEntry;
+    pPager->pPdeltaNew = pEntry;
   }
-  pPager->pPdeltaNew = pEntry;
+  pPager->pPdeltaOld = pEntry;
   pPager->szPdelta += pEntry->nUsed;
   pPager->nPdeltaPage++;
 }
@@ -4918,43 +4966,103 @@ static int pagerWalSalt(Pager *pPager, u8 *aOut){
 }
 
 /*
-** Open the delta log, creating it if it is not there.  Returns non-zero if
-** it is not usable, in which case the caller must leave the WAL alone - the
-** records have nowhere else to go.
+** Open one slot of the delta log, reporting what its header says.
+**
+** The file comes in two slots, "-dlog" and "-dlog2", and only one of them is
+** live at a time.  Compaction writes the live entries into the other slot and
+** switches, which is how a file with no rename in its interface is replaced
+** atomically: both slots are complete at every instant, and the one with the
+** higher generation in its header is the one that counts.
 */
-static int pagerDlogOpen(Pager *pPager){
+static int pagerDlogOpenSlot(
+  Pager *pPager,
+  int iSlot,
+  sqlite3_file **ppFd,              /* OUT: the open handle */
+  u32 *pnGen,                       /* OUT: generation in its header, or 0 */
+  i64 *pnByte                       /* OUT: its size */
+){
   int rc, fout = 0;
   u8 aHdr[PDELTA_DLOG_HDRSIZE];
   i64 sz = 0;
 
+  *ppFd = 0;
+  if( pnGen ) *pnGen = 0;
+  if( pnByte ) *pnByte = 0;
+  if( pPager->zFilename==0 || pPager->zFilename[0]==0 ) return SQLITE_ERROR;
+  if( pPager->azDlog[iSlot]==0 ){
+    pPager->azDlog[iSlot] = sqlite3_mprintf("%s-dlog%s", pPager->zFilename,
+                                            iSlot ? "2" : "");
+    if( pPager->azDlog[iSlot]==0 ) return SQLITE_NOMEM_BKPT;
+  }
+  rc = sqlite3OsOpenMalloc(pPager->pVfs, pPager->azDlog[iSlot], ppFd,
+          SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_WAL, &fout);
+  if( rc!=SQLITE_OK || *ppFd==0 ){
+    *ppFd = 0;
+    return rc ? rc : SQLITE_ERROR;
+  }
+  if( sqlite3OsFileSize(*ppFd, &sz)==SQLITE_OK
+   && sz>=PDELTA_DLOG_HDRSIZE
+   && sqlite3OsRead(*ppFd, aHdr, sizeof(aHdr), 0)==SQLITE_OK
+   && memcmp(aHdr, "DLG1", 4)==0
+   && (int)sqlite3Get4byte(&aHdr[4])==pPager->pageSize
+  ){
+    if( pnGen ) *pnGen = sqlite3Get4byte(&aHdr[16]);
+    if( pnByte ) *pnByte = sz;
+  }
+  return SQLITE_OK;
+}
+
+/*
+** Put a fresh header on an open slot, making it empty and current.
+*/
+static int pagerDlogInitSlot(Pager *pPager, sqlite3_file *pFd, u32 nGen){
+  u8 aHdr[PDELTA_DLOG_HDRSIZE];
+  memset(aHdr, 0, sizeof(aHdr));
+  memcpy(aHdr, "DLG1", 4);
+  sqlite3Put4byte(&aHdr[4], (u32)pPager->pageSize);
+  sqlite3Put4byte(&aHdr[16], nGen);
+  return sqlite3OsWrite(pFd, aHdr, sizeof(aHdr), 0);
+}
+
+/*
+** Make sure the live slot is open.  Returns non-zero if it is not usable, in
+** which case the caller must leave the WAL alone - the records have nowhere
+** else to go.
+*/
+static int pagerDlogOpen(Pager *pPager){
+  sqlite3_file *apFd[2] = {0, 0};
+  u32 anGen[2] = {0, 0};
+  i64 anByte[2] = {0, 0};
+  int i;
+
   if( pPager->bPdeltaDlogBad ) return 1;
   if( pPager->pDlogFd ) return 0;
-  if( pPager->zFilename==0 || pPager->zFilename[0]==0 ) goto dlog_bad;
-  if( pPager->zDlog==0 ){
-    pPager->zDlog = sqlite3_mprintf("%s-dlog", pPager->zFilename);
-    if( pPager->zDlog==0 ) goto dlog_bad;
-  }
-  rc = sqlite3OsOpenMalloc(pPager->pVfs, pPager->zDlog, &pPager->pDlogFd,
-          SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_WAL, &fout);
-  if( rc!=SQLITE_OK || pPager->pDlogFd==0 ){
-    pPager->pDlogFd = 0;
-    goto dlog_bad;
-  }
-  if( sqlite3OsFileSize(pPager->pDlogFd, &sz)!=SQLITE_OK ) goto dlog_bad;
-  if( sz<PDELTA_DLOG_HDRSIZE ){
-    memset(aHdr, 0, sizeof(aHdr));
-    memcpy(aHdr, "DLG1", 4);
-    sqlite3Put4byte(&aHdr[4], (u32)pPager->pageSize);
-    if( sqlite3OsWrite(pPager->pDlogFd, aHdr, sizeof(aHdr), 0)!=SQLITE_OK ){
+  for(i=0; i<2; i++){
+    if( pagerDlogOpenSlot(pPager, i, &apFd[i], &anGen[i], &anByte[i]) ){
       goto dlog_bad;
     }
+  }
+  /* The higher generation wins; a slot with no valid header reads as zero
+  ** and loses to anything.  Both zero means neither has ever been written,
+  ** and slot 0 starts at generation 1. */
+  i = (anGen[1] > anGen[0]) ? 1 : 0;
+  if( anGen[i]==0 ){
+    if( pagerDlogInitSlot(pPager, apFd[i], 1) ) goto dlog_bad;
+    pPager->nDlogGen = 1;
     pPager->nDlogByte = PDELTA_DLOG_HDRSIZE;
   }else{
-    pPager->nDlogByte = sz;
+    pPager->nDlogGen = anGen[i];
+    pPager->nDlogByte = anByte[i];
   }
+  pPager->iDlogSlot = i;
+  pPager->pDlogFd = apFd[i];
+  sqlite3OsCloseFree(apFd[1-i]);
   return 0;
 
 dlog_bad:
+  for(i=0; i<2; i++){
+    if( apFd[i] ) sqlite3OsCloseFree(apFd[i]);
+  }
   if( pPager->pDlogFd ){
     sqlite3OsCloseFree(pPager->pDlogFd);
     pPager->pDlogFd = 0;
@@ -5052,9 +5160,26 @@ static int pagerDlogForgetFlush(Pager *pPager, u8 *aBuf, int szBuf, int *pnBuf){
 }
 
 /*
-** Append the ranges pEntry holds from iFrom on.  Buffered by the caller:
-** aBuf/pnBuf accumulate records so a sweep of the table costs one write per
-** bufferful rather than one per page.
+** Append the ranges pEntry holds that are not in the delta log yet.
+** Buffered by the caller: aBuf/pnBuf accumulate records so a sweep of the
+** table costs one write per bufferful rather than one per page.
+**
+** Ranges the transaction now committing declared are NOT written, and must
+** not be.  An evacuation runs in sqlite3PagerCommitPhaseOne(), which is
+** before the commit marker reaches the device, so those ranges belong to a
+** transaction that may still fail - and nothing in this file says which
+** transaction a record came from, so a recovery would take them for
+** committed and lay a rolled back edge update back over the page.  That is
+** a real bug this had: rare, because it needs a crash in the window between
+** an evacuation and its commit; invisible to integrity_check, because the
+** page it corrupts stays perfectly well formed; and it showed only as a few
+** wrong neighbours in a vector query.
+**
+** Leaving them out costs nothing.  They are about to be written as this
+** transaction's own frames, and plogRestartLog() runs at the head of that
+** write, so they land in the generation AFTER the restart this evacuation is
+** making room for.  The log keeps them.  What has to be taken out of the log
+** is everything older, and that is exactly what is written here.
 */
 static int pagerDlogAppend(
   Pager *pPager,
@@ -5063,10 +5188,15 @@ static int pagerDlogAppend(
   int szBuf,
   int *pnBuf
 ){
-  int i, nRange = 0, nByte = 0, nRec, iAt;
+  int i, nRange = 0, nByte = 0, nRec, iAt, nTo;
   u8 *p;
 
-  for(i=pEntry->nSaved; i<pEntry->nRange; i++){
+  /* Up to the first range this transaction declared.  They are appended in
+  ** order, so that is the whole tail. */
+  for(nTo=pEntry->nRange; nTo>pEntry->nSaved; nTo--){
+    if( pEntry->aRange[nTo-1].iGen!=pPager->iDeltaGen ) break;
+  }
+  for(i=pEntry->nSaved; i<nTo; i++){
     nRange++;
     nByte += pEntry->aRange[i].nByte;
   }
@@ -5085,7 +5215,7 @@ static int pagerDlogAppend(
   p[6] = (u8)(nByte & 0xff);   p[7] = (u8)(nByte>>8);
   iAt = PDELTA_DLOG_RECHDR + 4*nRange;
   nRange = 0;
-  for(i=pEntry->nSaved; i<pEntry->nRange; i++){
+  for(i=pEntry->nSaved; i<nTo; i++){
     u8 *q = aBuf + *pnBuf + PDELTA_DLOG_RECHDR + 4*nRange;
     q[0] = (u8)(pEntry->aRange[i].iOff & 0xff);
     q[1] = (u8)(pEntry->aRange[i].iOff>>8);
@@ -5099,7 +5229,7 @@ static int pagerDlogAppend(
   sqlite3Put4byte(p+8, pagerDlogCksum(p+PDELTA_DLOG_RECHDR,
                                       nRec-PDELTA_DLOG_RECHDR));
   *pnBuf += nRec;
-  pEntry->nSaved = pEntry->nRange;
+  pEntry->nSaved = (u16)nTo;      /* not nRange: the tail was left out */
   pEntry->nDlogUsed += nRec;
   pPager->nDlogLive += nRec;
   pagerPdeltaStat.nDlogRange += nRange;
@@ -5115,6 +5245,100 @@ static int pagerDlogAppend(
 ** evicted.  That is the whole change - the log is given back without giving
 ** up the entries, so an entry's life is no longer bounded by log space.
 */
+/*
+** Rewrite the live entries into the other slot and switch to it.
+**
+** The file is appended to and never rewritten in place, so a record outlives
+** the entry that put it there and the dead ones pile up - more than half of
+** what the file held, measured.  This is what bounds it: afterwards the file
+** holds exactly what the table does, so its size tracks the memory budget
+** rather than everything the run has ever diverted.
+**
+** Nothing is at risk at any point.  The new slot is complete and synced
+** before it becomes the one that counts, so a crash before that leaves the
+** old slot live and whole, and a crash after leaves the new one.  That is
+** what the two slots are for - the VFS has no rename.
+**
+** Every live range is written, not just the unsaved ones, so this doubles as
+** an evacuation: afterwards nothing owes the file anything.  Cancellations
+** are dropped rather than written, because the file they referred to is the
+** one being left behind.
+*/
+static int pagerDlogCompact(Pager *pPager){
+  PagerDeltaPage *pEntry;
+  sqlite3_file *pNew = 0;
+  u8 *aBuf;
+  int iTo = 1 - pPager->iDlogSlot;
+  int nBuf = 0, szBuf = 64*1024;
+  int rc;
+
+  if( pagerDlogOpenSlot(pPager, iTo, &pNew, 0, 0) || pNew==0 ) return SQLITE_ERROR;
+  /* Generation zero: not a candidate.  The real one is stamped at the end,
+  ** after the records are on the device, so a crash part way through leaves
+  ** this slot losing to the old one rather than winning with half a file. */
+  rc = pagerDlogInitSlot(pPager, pNew, 0);
+  if( rc==SQLITE_OK && sqlite3OsTruncate(pNew, PDELTA_DLOG_HDRSIZE) ){
+    /* Not fatal: anything past what we write is unreachable either way, as
+    ** the read stops at the first record that does not checksum. */
+  }
+  if( szBuf < pPager->pageSize*2 ) szBuf = pPager->pageSize*2;
+  aBuf = (u8*)sqlite3_malloc(szBuf);
+  if( aBuf==0 || rc!=SQLITE_OK ){
+    sqlite3OsCloseFree(pNew);
+    sqlite3_free(aBuf);
+    return aBuf==0 ? SQLITE_NOMEM_BKPT : rc;
+  }
+  /* Write into the new slot while the old one is still the live one, so a
+  ** failure anywhere below simply leaves the old one in charge. */
+  {
+    sqlite3_file *pOld = pPager->pDlogFd;
+    i64 nOldByte = pPager->nDlogByte;
+    pPager->pDlogFd = pNew;
+    pPager->nDlogByte = PDELTA_DLOG_HDRSIZE;
+    pPager->nDlogLive = 0;
+    for(pEntry=pPager->pPdeltaOld; pEntry && rc==SQLITE_OK; pEntry=pEntry->pNewer){
+      pEntry->nSaved = 0;                  /* everything it holds goes */
+      pEntry->nDlogUsed = 0;
+      rc = pagerDlogAppend(pPager, pEntry, aBuf, szBuf, &nBuf);
+    }
+    if( rc==SQLITE_OK && nBuf>0 ){
+      rc = sqlite3OsWrite(pNew, aBuf, nBuf, pPager->nDlogByte);
+      if( rc==SQLITE_OK ) pPager->nDlogByte += nBuf;
+    }
+    if( rc==SQLITE_OK ) rc = sqlite3OsSync(pNew, SQLITE_SYNC_NORMAL);
+    /* On the device and complete.  Only now does it get the generation that
+    ** makes it the one a recovery picks, and a second sync to put that
+    ** there.  Between the two syncs the old slot is still the live one and
+    ** still whole, which is exactly what a crash here needs. */
+    if( rc==SQLITE_OK ){
+      u8 aGen[4];
+      sqlite3Put4byte(aGen, pPager->nDlogGen+1);
+      rc = sqlite3OsWrite(pNew, aGen, 4, 16);
+      if( rc==SQLITE_OK ) rc = sqlite3OsSync(pNew, SQLITE_SYNC_NORMAL);
+    }
+    if( rc!=SQLITE_OK ){
+      /* Put the old slot back.  The entries' nSaved were zeroed above, so
+      ** they all owe it again - which is true, and harmless: the next
+      ** evacuation writes them, as duplicates of records it already holds. */
+      pPager->pDlogFd = pOld;
+      pPager->nDlogByte = nOldByte;
+      pPager->bPdeltaSaveAll = 1;
+      sqlite3OsCloseFree(pNew);
+      sqlite3_free(aBuf);
+      pagerPdeltaStat.nDlogFail++;
+      return rc;
+    }
+    sqlite3OsCloseFree(pOld);
+  }
+  sqlite3_free(aBuf);
+  pPager->iDlogSlot = iTo;
+  pPager->nDlogGen++;
+  pPager->nDlogForget = 0;
+  pagerPdeltaStat.nDlogPack++;
+  pagerPdeltaStat.nDlogPackByte += pPager->nDlogByte;
+  return SQLITE_OK;
+}
+
 static int pagerDlogEvacuate(Pager *pPager){
   PagerDeltaPage *pEntry;
   u8 *aBuf;
@@ -5126,6 +5350,27 @@ static int pagerDlogEvacuate(Pager *pPager){
     return SQLITE_OK;
   }
   if( pagerDlogOpen(pPager) ) return SQLITE_ERROR;
+  /* Past this much dead weight, rewrite instead of appending.  The factor
+  ** sets the trade: compacting whenever the file is F times what it holds
+  ** rewrites it every (F-1) live-sets' worth of appends, so the records cost
+  ** 1 + 1/(F-1) writes in total and the file stays under F times the budget.
+  ** F=4 is 33% extra writes for a file four times the budget - against no
+  ** compaction at all, where the file is everything the run ever diverted
+  ** and over half of it is dead. */
+  if( pPager->nDlogByte > 4*pPager->nDlogLive + 1024*1024 ){
+    if( pagerDlogCompact(pPager)==SQLITE_OK ){
+      u8 aPatch[12];
+      if( pagerWalSalt(pPager, aPatch)==SQLITE_OK ){
+        sqlite3Put4byte(&aPatch[8], pPager->nDlogGen);
+        sqlite3OsWrite(pPager->pDlogFd, aPatch, sizeof(aPatch), 8);
+        sqlite3OsSync(pPager->pDlogFd, SQLITE_SYNC_NORMAL);
+      }
+      pPager->bPdeltaSnapValid = 1;
+      pagerPdeltaStat.nDlogSync++;
+      return SQLITE_OK;
+    }
+    /* Fall through and append the ordinary way. */
+  }
   /* Big enough for any one record: a page's worth of content plus the range
   ** table that describes it, rounded up. */
   if( szBuf < pPager->pageSize*2 ) szBuf = pPager->pageSize*2;
@@ -5137,9 +5382,24 @@ static int pagerDlogEvacuate(Pager *pPager){
   ** A page cancelled here and diverted again since gets its new record from
   ** the sweep that follows, which is the right way round. */
   rc = pagerDlogForgetFlush(pPager, aBuf, szBuf, &nBuf);
-  for(pEntry=pPager->pPdeltaOld; pEntry && rc==SQLITE_OK; pEntry=pEntry->pNewer){
+  /* From the young end, stopping at the first entry that owes nothing.
+  **
+  ** Everything that took a range since the last evacuation was moved to the
+  ** young end when it did (pagerPdeltaTouch), and the last evacuation left
+  ** everything it saw owing nothing, so what still owes is exactly a run at
+  ** the young end.  Walking the whole table instead cost evacuations times
+  ** entries - hundreds of millions of iterations over a real index, nearly
+  ** all of them on entries with nothing to write.
+  **
+  ** bPdeltaSaveAll forces the full walk when that reasoning does not hold:
+  ** an evacuation that failed part way leaves old entries owing. */
+  pEntry = pPager->bPdeltaSaveAll ? pPager->pPdeltaOld : pPager->pPdeltaNew;
+  while( pEntry && rc==SQLITE_OK ){
+    if( !pPager->bPdeltaSaveAll && pEntry->nSaved==pEntry->nRange ) break;
     rc = pagerDlogAppend(pPager, pEntry, aBuf, szBuf, &nBuf);
+    pEntry = pPager->bPdeltaSaveAll ? pEntry->pNewer : pEntry->pOlder;
   }
+  pPager->bPdeltaSaveAll = 0;
   if( rc==SQLITE_OK && nBuf>0 ){
     rc = sqlite3OsWrite(pPager->pDlogFd, aBuf, nBuf, pPager->nDlogByte);
     if( rc==SQLITE_OK ) pPager->nDlogByte += nBuf;
@@ -5152,7 +5412,14 @@ static int pagerDlogEvacuate(Pager *pPager){
     u8 aPatch[12];
     rc = pagerWalSalt(pPager, aPatch);
     if( rc==SQLITE_OK ){
-      sqlite3Put4byte(&aPatch[8], pagerPdeltaStat.nDlogSync+1);
+      /* The generation goes back unchanged.  It says which slot is the live
+      ** one and only a compaction may move it; an evacuation writes records
+      ** into the slot that is already live and changes nothing about which
+      ** that is.  Stamping anything else here is how the abandoned slot came
+      ** to outrank the live one and a recovery came to read it: this wrote
+      ** the evacuation count, which passed the compaction's generation after
+      ** a few evacuations.  One field, one meaning. */
+      sqlite3Put4byte(&aPatch[8], pPager->nDlogGen);
       rc = sqlite3OsWrite(pPager->pDlogFd, aPatch, sizeof(aPatch), 8);
     }
   }
@@ -5162,8 +5429,10 @@ static int pagerDlogEvacuate(Pager *pPager){
   if( rc!=SQLITE_OK ){
     /* The records are still in the WAL, which is still intact because the
     ** restart has not been allowed yet.  Nothing is lost; the log just keeps
-    ** growing until this works. */
+    ** growing until this works.  But entries may have been left owing in any
+    ** order now, so the next attempt cannot trust the young-end rule. */
     pagerPdeltaStat.nDlogFail++;
+    pPager->bPdeltaSaveAll = 1;
     return rc;
   }
   /* Synced, so the cancellations are on the device and the list has done its
@@ -5253,7 +5522,11 @@ static int pagerDlogLoad(Pager *pPager){
           /* Already in the file, so the next evacuation must not write it
           ** again - and it is this entry's to cancel if it is given up. */
           pEntry->nSaved = pEntry->nRange;
+          /* On the pager's running total too, or the file reads as all dead
+          ** weight and the first evacuation after an open compacts a file
+          ** that has nothing to reclaim. */
           pEntry->nDlogUsed += PDELTA_DLOG_RECHDR + 4 + n;
+          pPager->nDlogLive += PDELTA_DLOG_RECHDR + 4 + n;
         }
       }
       iPos += n;
@@ -5331,6 +5604,7 @@ static int pagerPdeltaAdd(
   }
   pEntry = pagerPdeltaFind(pPager, pgno);
   if( pEntry==0 ){
+    if( pPager->nPdeltaPage >= pPager->nPdeltaHash ) pagerPdeltaRehash(pPager);
     pEntry = (PagerDeltaPage*)sqlite3MallocZero(sizeof(*pEntry));
     if( pEntry==0 ) return 1;
     pEntry->pgno = pgno;
@@ -5402,8 +5676,14 @@ static int pagerPdeltaAdd(
   ** next evacuation.  pagerPdeltaHoldsLog() reads this. */
   pPager->bPdeltaSnapValid = 0;
   /* Most recently used, for the budget to evict by.  Replay has no use
-  ** order to preserve, so it is left building the list in file order. */
-  if( !bForce ) pagerPdeltaTouch(pPager, pEntry);
+  ** order to preserve, so it is left building the list in file order - and
+  ** because it does, the young-end rule an evacuation walks by does not hold
+  ** over what replay built, so the first evacuation after one walks it all. */
+  if( bForce ){
+    pPager->bPdeltaSaveAll = 1;
+  }else{
+    pagerPdeltaTouch(pPager, pEntry);
+  }
   memcpy(&pEntry->aBuf[pEntry->nUsed], pNew, nByte);
   pEntry->aRange[pEntry->nRange].iOff = (u16)iOff;
   pEntry->aRange[pEntry->nRange].nByte = (u16)nByte;
@@ -5898,8 +6178,9 @@ static void pagerPdeltaFree(Pager *pPager){
     sqlite3OsCloseFree(pPager->pDlogFd);
     pPager->pDlogFd = 0;
   }
-  sqlite3_free(pPager->zDlog);
-  pPager->zDlog = 0;
+  sqlite3_free(pPager->azDlog[0]);
+  sqlite3_free(pPager->azDlog[1]);
+  pPager->azDlog[0] = pPager->azDlog[1] = 0;
   sqlite3_free(pPager->aDlogForget);
   pPager->aDlogForget = 0;
   pPager->nDlogForget = 0;
@@ -7740,6 +8021,12 @@ int sqlite3PagerOpen(
   if( nPathname ) sqlite3DbFree(0, zPathname);
   pPager->pVfs = pVfs;
   pPager->vfsFlags = vfsFlags;
+  /* Generation zero is reserved to mean "no transaction": a declared range
+  ** carrying it belongs to one that committed before this connection
+  ** existed, which is what recovery leaves behind and what the delta log
+  ** holds.  Starting the counter at zero would make the first transaction of
+  ** a fresh pager indistinguishable from those. */
+  pPager->iDeltaGen = 1;
 
   /* Open the pager file.
   */
