@@ -535,6 +535,20 @@ static struct DiskAnnEdgeStat {
   u64 nNodeAlloc;
   u64 mxRowid;
   u64 nNodeSkip;                  /* rowids outside the tracked range */
+  /* Revisit gaps, for sizing a per-node log.
+  **
+  ** A log whose records are graph operations ("u was offered to v") rather
+  ** than bytes is merged into a node's block when the block is next written.
+  ** So what a deferral window W buys is: every revisit of a node that falls
+  ** within W joins a pending set that is already open and costs no further
+  ** block write.  The number of block writes left is the number of revisits
+  ** whose gap exceeds W, and that is what this histogram answers for every
+  ** W at once.  Gaps are counted in flushes elapsed anywhere, which is the
+  ** unit a window would actually be expressed in. */
+  u64 *aLastSeq;                  /* flush sequence of a node's last write */
+  u64 nSeq;                       /* flushes so far, as a sequence number */
+  u64 aGapHist[34];               /* [k] = revisits with gap in [2^(k-1),2^k) */
+  u64 nFirst;                     /* nodes' first write - no gap to measure */
 } diskAnnEdgeStat;
 
 static void diskAnnEdgeReport(void);
@@ -587,6 +601,7 @@ static void diskAnnEdgeNodeBump(u64 nRowid){
   if( nRowid>=p->nNodeAlloc ){
     u64 nNew = p->nNodeAlloc ? p->nNodeAlloc : 65536;
     u32 *aNew;
+    u64 *aSeqNew;
     while( nNew<=nRowid ) nNew *= 2;
     /* Raw realloc: this outlives the library's allocator and must not show
     ** up in the memory accounting being measured. */
@@ -594,10 +609,25 @@ static void diskAnnEdgeNodeBump(u64 nRowid){
     if( aNew==0 ){ p->nNodeSkip++; return; }
     memset(aNew+p->nNodeAlloc, 0, (size_t)(nNew-p->nNodeAlloc)*sizeof(u32));
     p->aNode = aNew;
+    aSeqNew = realloc(p->aLastSeq, (size_t)nNew*sizeof(u64));
+    if( aSeqNew==0 ){ p->nNodeSkip++; return; }
+    memset(aSeqNew+p->nNodeAlloc, 0, (size_t)(nNew-p->nNodeAlloc)*sizeof(u64));
+    p->aLastSeq = aSeqNew;
     p->nNodeAlloc = nNew;
   }
   if( nRowid>p->mxRowid ) p->mxRowid = nRowid;
   p->aNode[nRowid]++;
+  /* Sequence numbers start at 1 so that zero can mean "never written". */
+  p->nSeq++;
+  if( p->aLastSeq[nRowid]==0 ){
+    p->nFirst++;
+  }else{
+    u64 gap = p->nSeq - p->aLastSeq[nRowid];
+    int k = 0;
+    while( k<33 && (gap>>k)!=0 ) k++;
+    p->aGapHist[k]++;
+  }
+  p->aLastSeq[nRowid] = p->nSeq;
 }
 
 /*
@@ -721,6 +751,41 @@ static void diskAnnEdgeReport(void){
     (unsigned long long)nNode,
     nNode ? (double)nNodeFlush/(double)nNode : 0.0,
     (unsigned long long)p->nNodeSkip);
+
+  /* What a per-node operation log would cost and absorb.
+  **
+  ** The bytes are the irreducible content of one edge offer: which node is
+  ** offering (8), which node is offered (8), and the distance between them
+  ** (4).  Everything else a slot write puts on the device - the whole copy
+  ** of the offered node's vector - is already in that node's own record, so
+  ** a log does not have to carry it.  The vector is needed only at merge,
+  ** where it is read from there.
+  **
+  ** Absorption is read off the gap histogram: with a window of W flushes,
+  ** every revisit closer than W joins a pending set that is already open,
+  ** and only the rest need a block write of their own. */
+  if( p->nSeq>0 ){
+    u64 nOffer = p->nSlotTotal;
+    u64 nAbsorb = 0;                /* revisits inside the window */
+    int m;
+    fprintf(stderr,
+      "              per-node log: offers=%llu  logical=%.2fMB (20B each)\n",
+      (unsigned long long)nOffer, (double)nOffer*20.0/(1024*1024));
+    fprintf(stderr, "              block writes by window:");
+    for(m=1; m<=20; m++){
+      u64 nWrite;
+      /* Bucket m holds gaps in [2^(m-1), 2^m), so after folding it in,
+      ** nAbsorb is every revisit closer than 2^m flushes. */
+      nAbsorb += p->aGapHist[m];
+      if( ((u64)1<<m) > p->nSeq ) break;
+      nWrite = p->nFlush - nAbsorb;
+      fprintf(stderr, "  <%llu:%llu(%.1fx)", (unsigned long long)1<<m,
+              (unsigned long long)nWrite,
+              nWrite ? (double)p->nFlush/(double)nWrite : 0.0);
+    }
+    fprintf(stderr, "\n              never revisited: %llu nodes\n",
+            (unsigned long long)p->nFirst);
+  }
 
   zOut = getenv("LIBSQL_DISKANN_EDGESTAT_OUT");
   if( zOut && p->aNode ){
