@@ -293,6 +293,7 @@ int libsql_pager_codec(libsql_pghdr *p, void **ret);
 /* Per-page write census; no-ops unless LIBSQL_PGSTAT is set.  See pager.c. */
 void libsql_pgstat_frame(u32 pgno, u32 nByte);
 void libsql_pgstat_ckpt(u32 pgno, u32 szPage);
+void libsql_pgstat_epoch(void);
 
 typedef libsql_pghdr PgHdr;
 typedef sqlite3_wal Wal;
@@ -2601,6 +2602,10 @@ static int plogCheckpoint(
         i64 nReq = ((i64)mxPage * szPage);
         i64 nSize;                    /* Current size of database file */
         sqlite3OsFileControl(pWal->pDbFd, SQLITE_FCNTL_CKPT_START, 0);
+        /* Everything appended since the previous checkpoint is what this one
+        ** has to choose among, so the interval's density is read off here,
+        ** before any of it is retired. */
+        libsql_pgstat_epoch();
         rc = sqlite3OsFileSize(pWal->pDbFd, &nSize);
         if( rc==SQLITE_OK && nSize<nReq ){
           if( (nSize+65536+(i64)pWal->hdr.mxFrame*szPage)<nReq ){

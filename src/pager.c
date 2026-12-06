@@ -3550,6 +3550,8 @@ struct PgStatEnt {
   u32 nFrame;                   /* WAL frame appends naming this page */
   u32 nCkpt;                    /* checkpoint copies into the db file */
   u64 nFrameByte;               /* bytes appended (plog frames vary in size) */
+  u32 nEpoch;                   /* frame appends since the last checkpoint */
+  u64 nEpochByte;               /* and their bytes */
 };
 
 static struct PgStatCensus {
@@ -3602,6 +3604,8 @@ void libsql_pgstat_frame(u32 pgno, u32 nByte){
   if( pEnt ){
     pEnt->nFrame++;
     pEnt->nFrameByte += nByte;
+    pEnt->nEpoch++;
+    pEnt->nEpochByte += nByte;
   }
 }
 
@@ -3632,6 +3636,89 @@ static int pgStatCmpByte(const void *pA, const void *pB){
   const PgStatRank *b = (const PgStatRank*)pB;
   if( a->nByte!=b->nByte ) return a->nByte < b->nByte ? 1 : -1;
   return a->pgno < b->pgno ? -1 : a->pgno > b->pgno;
+}
+
+/*
+** Per-checkpoint-interval density (LIBSQL_PGSTAT=1, one line per
+** checkpoint to LIBSQL_PGSTAT_EPOCH_OUT, default stderr).
+**
+** The run-cumulative census above answers a question about a persistent
+** tier.  It cannot answer the one a checkpoint asks, which is local: of the
+** frames waiting in the log right now, how are they spread over pages?
+** Writing a page retires every frame it holds, so a page holding 100 of
+** them costs the same 4 KB as one holding 1 and retires a hundred times the
+** pending work.  Whether choosing by that is worth anything depends on the
+** spread *inside one interval*, and a skew measured over a whole run can be
+** produced by pages that are each written steadily at different rates -
+** which would leave a checkpoint nothing to choose.
+**
+** So the counters reset at every checkpoint, and each interval reports its
+** own distribution.
+*/
+static void pgStatEpochReport(void){
+  struct PgStatCensus *p = &pgStatCensus;
+  static FILE *out = 0;
+  static u64 iEpoch = 0;
+  static const double aQ[] = { 0.50, 0.90, 0.99 };
+  static const double aTop[] = { 0.01, 0.05, 0.10, 0.50 };
+  PgStatRank *aRank;
+  u32 i, nRank = 0;
+  u64 nTotal = 0;
+
+  if( p->a==0 || p->mxPgno==0 ) return;
+  aRank = (PgStatRank*)malloc(sizeof(PgStatRank)*(p->mxPgno+1));
+  if( aRank==0 ) return;
+  for(i=1; i<=p->mxPgno; i++){
+    if( p->a[i].nEpoch==0 ) continue;
+    aRank[nRank].pgno = i;
+    aRank[nRank].nWrite = p->a[i].nEpoch;
+    aRank[nRank].nByte = p->a[i].nEpochByte;
+    nTotal += p->a[i].nEpoch;
+    nRank++;
+    p->a[i].nEpoch = 0;
+    p->a[i].nEpochByte = 0;
+  }
+  if( nRank==0 ){ free(aRank); return; }
+
+  if( out==0 ){
+    const char *z = getenv("LIBSQL_PGSTAT_EPOCH_OUT");
+    out = (z && z[0]) ? fopen(z, "w") : 0;
+    if( out==0 ) out = stderr;
+    fprintf(out, "epoch,pages,frames,mean,p50,p90,p99,max");
+    for(i=0; i<sizeof(aTop)/sizeof(aTop[0]); i++){
+      fprintf(out, ",top%.0f_pct", aTop[i]*100);
+    }
+    fprintf(out, "\n");
+  }
+
+  qsort(aRank, nRank, sizeof(PgStatRank), pgStatCmpWrite);
+  fprintf(out, "%llu,%u,%llu,%.2f", (unsigned long long)iEpoch++,
+          nRank, (unsigned long long)nTotal, (double)nTotal/(double)nRank);
+  /* Quantiles of the per-page count, taken off the descending rank: the
+  ** q'th quantile is the page at position (1-q) from the hot end. */
+  for(i=0; i<sizeof(aQ)/sizeof(aQ[0]); i++){
+    u32 j = (u32)((1.0-aQ[i])*(double)nRank);
+    if( j>=nRank ) j = nRank-1;
+    fprintf(out, ",%u", aRank[j].nWrite);
+  }
+  fprintf(out, ",%u", aRank[0].nWrite);
+  /* Coverage: what fraction of the interval's frames the hottest pages hold.
+  ** This is exactly the work a byte-budgeted checkpoint retires. */
+  for(i=0; i<sizeof(aTop)/sizeof(aTop[0]); i++){
+    u32 j, nTake = (u32)(aTop[i]*(double)nRank);
+    u64 nRun = 0;
+    if( nTake==0 ) nTake = 1;
+    for(j=0; j<nTake; j++) nRun += aRank[j].nWrite;
+    fprintf(out, ",%.1f", 100.0*(double)nRun/(double)nTotal);
+  }
+  fprintf(out, "\n");
+  fflush(out);
+  free(aRank);
+}
+
+void libsql_pgstat_epoch(void){
+  if( !pgStatEnabled() ) return;
+  pgStatEpochReport();
 }
 
 /*
