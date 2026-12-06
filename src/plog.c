@@ -691,10 +691,34 @@ static void plogWriteReport(void){
 ** See PagerDeltaTable in pager.c for why the ranges are held there at all. */
 #define PLOG_PT_DELTA  3
 
-/* Deltas allowed to pile up on one page before a whole page is written
-** again.  Reading the page costs one frame header read per link, so this is
-** what bounds read amplification. */
-#define PLOG_MAXCHAIN  16
+/* Ceiling on deltas piled up on one page, and so on the arrays the reader
+** walks a chain with.  The limit actually used is plogMaxChain(), which is
+** smaller by default; this only has to be large enough to let that be raised
+** without a rebuild, and small enough that the reader's arrays stay a
+** reasonable size on the stack. */
+#define PLOG_MAXCHAIN  128
+
+/* Deltas allowed to pile up on one page before a whole page is written again.
+**
+** Reading the page costs one frame header read per link, so this bounds read
+** amplification.  It also decides how much of the log is spent on whole pages:
+** at the default, chain overflow accounts for the great majority of the bytes
+** written, because a page that overflows gives up its whole size rather than
+** the few bytes that actually changed.
+**
+** LIBSQL_PLOG_MAXCHAIN overrides it, clamped to PLOG_MAXCHAIN.
+*/
+static int plogMaxChain(void){
+  static int nMaxChain = 0;
+  if( nMaxChain==0 ){
+    const char *z = getenv("LIBSQL_PLOG_MAXCHAIN");
+    int n = (z==0 || z[0]==0) ? 16 : atoi(z);
+    if( n<1 ) n = 1;
+    if( n>PLOG_MAXCHAIN ) n = PLOG_MAXCHAIN;
+    nMaxChain = n;
+  }
+  return nMaxChain;
+}
 
 /* Ranges one frame can carry; at least PAGER_PLOG_MAXRANGE in pager.c. */
 #define PLOG_MAXRANGE  32
@@ -4946,7 +4970,7 @@ static int plogFrames(
         }
       }
       nChain = (u16)((iPrev>0 && ptPrev!=PLOG_PT_FULL) ? nChainPrev+1 : 1);
-      if( nChain<=PLOG_MAXCHAIN
+      if( nChain<=plogMaxChain()
        && (iPrev>0 || p->pgno<=nDbFilePage)
       ){
         /* A page past the end of the database file, with no frame of its
