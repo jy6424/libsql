@@ -482,15 +482,29 @@ int nodeEdgesMetadataOffset(const DiskAnnIndex *pIndex){
 **
 ** Note this is an estimate, not a bound: the plain triangle inequality gives a
 ** sound lower bound but one too loose to prune anything in high dimensions.
+**
+** The law of cosines is a statement about Euclidean distance, so the cosine
+** metric needs a change of variable first.  Cosine distance depends only on
+** direction, and for unit vectors the Euclidean distance e satisfies
+** e^2 = 2(1 - cos) = 2d.  Working the triangle in that space and converting
+** back collapses to d(a,b) = d(c,a) + d(c,b) - 2*sqrt(d(c,a)*d(c,b))*cosTheta,
+** which at the default angle is just the sum.
 */
 static float diskAnnEstimateDistance(const DiskAnnIndex *pIndex, float distCA, float distCB){
-  float squared = distCA * distCA + distCB * distCB
-                - 2.0f * distCA * distCB * pIndex->crCosTheta;
-  /* rounding can push a degenerate triangle just below zero */
-  if( squared <= 0 ){
-    return 0;
+  float estimate;
+
+  if( pIndex->nDistanceFunc == VECTOR_METRIC_TYPE_COS ){
+    estimate = distCA + distCB;
+    if( pIndex->crCosTheta != 0 ){
+      estimate -= 2.0f * sqrt(distCA * distCB) * pIndex->crCosTheta;
+    }
+  }else{
+    estimate = distCA * distCA + distCB * distCB
+             - 2.0f * distCA * distCB * pIndex->crCosTheta;
+    /* rounding can push a degenerate triangle just below zero */
+    estimate = estimate <= 0 ? 0 : sqrt(estimate);
   }
-  return sqrt(squared);
+  return estimate <= 0 ? 0 : estimate;
 }
 
 void nodeBinInit(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, u64 nRowid, Vector *pVector){
