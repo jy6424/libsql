@@ -30,6 +30,8 @@ struct DiskAnnIndex {
   float pruningAlpha;  /* Alpha parameter for edge pruning during INSERT operation */
   int insertL;         /* Max size of candidate set (L) visited during INSERT operation */
   int searchL;         /* Max size of candidate set (L) visited during SEARCH operation (can be overriden from query in future) */
+  float crCosTheta;    /* cos of the representative angle used to estimate an unknown
+                       ** side of a distance triangle; see diskAnnEstimateDistance() */
 
   int nReads;
   int nWrites;
@@ -64,20 +66,26 @@ void blobSpotFree(BlobSpot *pBlobSpot);
 
 /*
  * Accessor for node binary format
- * - default format is the following:
- *   [u64 nRowid] [u16 nEdges] [6 byte padding] [node vector] [edge vector] * nEdges [trash vector] * (nMaxEdges - nEdges) ([u32 unused] [f32 distance] [u64 edgeId]) * nEdges
+ * - v4 (current) format is the following:
+ *   [u64 nRowid] [u16 nEdges] [6 byte padding] [node vector] ([u32 unused] [f32 distance] [u64 edgeId]) * nEdges
  *   Note, that 6 byte padding after nEdges required to align [node vector] by word boundary and avoid unaligned reads
- *   Note, that node vector and edge vector can have different representations (and edge vector can be smaller in size than node vector)
+ *
+ *   Up to v3 an array of nMaxEdges compressed neighbour vectors sat between the node
+ *   vector and the edge metadata, so that a node could rank its neighbours without
+ *   leaving its own block.  v4 drops that array: the stored per-edge distance plus the
+ *   distance already computed to the node itself are enough to estimate the distance to
+ *   a neighbour (diskAnnEstimateDistance), which is all ranking and pruning need.
+ *   The block loses the dominant term of its size and still answers in one read.
 */
 int nodeEdgesMaxCount(const DiskAnnIndex *pIndex);
 int nodeEdgesMetadataOffset(const DiskAnnIndex *pIndex);
 void nodeBinInit(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, u64 nRowid, Vector *pVector);
 void nodeBinVector(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot, Vector *pVector);
 u16 nodeBinEdges(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot);
-void nodeBinEdge(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot, int iEdge, u64 *pRowid, float *distance, Vector *pVector);
+void nodeBinEdge(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot, int iEdge, u64 *pRowid, float *distance);
 int nodeBinEdgeFindIdx(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot, u64 nRowid);
 void nodeBinPruneEdges(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int nPruned);
-void nodeBinReplaceEdge(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int iReplace, u64 nRowid, float distance, Vector *pVector);
+void nodeBinReplaceEdge(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int iReplace, u64 nRowid, float distance);
 void nodeBinDeleteEdge(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int iDelete);
 void nodeBinDebug(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot);
 
@@ -106,10 +114,19 @@ typedef u8 MetricType;
  * 1 - v1 version; node block format: [node meta] [node vector] [edge vectors] ... [ [u64 unused               ] [u64 edge rowid] ] ...
  * 2 - v2 version; node block format: [node meta] [node vector] [edge vectors] ... [ [u32 unused] [f32 distance] [u64 edge rowid] ] ...
  * 3 - v3 version; node meta aligned to 8-byte boundary (instead of having u64 + u16 size - we round it up to u64 + u64)
+ * 4 - v4 version; the edge vector array is gone.  A node block carries only its own
+ *     vector and, per edge, the neighbour's rowid and the distance to it.  Routing and
+ *     pruning estimate the missing side of the triangle from those stored distances
+ *     instead of reading a neighbour's vector - see diskAnnEstimateDistance().
 */
 #define VECTOR_FORMAT_V1                    1
 #define VECTOR_FORMAT_V2                    2
-#define VECTOR_FORMAT_DEFAULT               3
+#define VECTOR_FORMAT_V3                    3
+#define VECTOR_FORMAT_V4                    4
+#define VECTOR_FORMAT_DEFAULT               4
+
+/* true when a node block carries no neighbour vectors */
+#define VECTOR_FORMAT_NO_EDGE_VECTOR(v)     ((v) >= VECTOR_FORMAT_V4)
 
 /* type of the vector index */
 #define VECTOR_INDEX_TYPE_PARAM_ID          2
@@ -142,8 +159,19 @@ typedef u8 MetricType;
 
 #define VECTOR_COMPRESS_NEIGHBORS_PARAM_ID  11
 
+/*
+ * cos of the representative angle for distance estimation (v4+).
+ *
+ * In high dimensions the angle between two independent vectors concentrates
+ * sharply around pi/2, so 0 - the limit value - is a good default and needs no
+ * training.  Raising it makes the estimate smaller, which prunes more and errs
+ * more; it is the one knob this scheme adds.
+*/
+#define VECTOR_CROUTING_COS_PARAM_ID        12
+#define VECTOR_CROUTING_COS_DEFAULT         0.0
+
 /* total amount of vector index parameters */
-#define VECTOR_PARAM_IDS_COUNT              11
+#define VECTOR_PARAM_IDS_COUNT              12
 
 /*
  * Vector index parameters are stored in simple binary format (1 byte tag + 8 byte u64 integer / f64 float)

@@ -432,6 +432,12 @@ int edgeMetadataSize(int nFormatVersion){
 }
 
 int nodeEdgeOverhead(int nFormatVersion, int nEdgeVectorSize){
+  /* From v4 an edge costs only its metadata: the neighbour's rowid and the
+  ** distance to it.  That is the whole point of the format - at 128 float32
+  ** dimensions it takes an edge from 136+16 bytes down to 16. */
+  if( VECTOR_FORMAT_NO_EDGE_VECTOR(nFormatVersion) ){
+    return edgeMetadataSize(nFormatVersion);
+  }
   return nEdgeVectorSize + edgeMetadataSize(nFormatVersion);
 }
 
@@ -447,10 +453,44 @@ int nodeEdgesMaxCount(const DiskAnnIndex *pIndex){
 
 int nodeEdgesMetadataOffset(const DiskAnnIndex *pIndex){
   unsigned int offset;
-  unsigned int nMaxEdges = nodeEdgesMaxCount(pIndex);
-  offset = nodeMetadataSize(pIndex->nFormatVersion) + pIndex->nNodeVectorSize + nMaxEdges * pIndex->nEdgeVectorSize;
+  unsigned int nMaxEdges;
+
+  offset = nodeMetadataSize(pIndex->nFormatVersion) + pIndex->nNodeVectorSize;
+  if( !VECTOR_FORMAT_NO_EDGE_VECTOR(pIndex->nFormatVersion) ){
+    nMaxEdges = nodeEdgesMaxCount(pIndex);
+    offset += nMaxEdges * pIndex->nEdgeVectorSize;
+  }
   assert( offset <= pIndex->nBlockSize );
   return offset;
+}
+
+/*
+** Estimate the third side of a distance triangle from the two sides that meet at
+** a common vertex c: given dist(c,a) and dist(c,b), guess dist(a,b).
+**
+** The law of cosines is exact given the angle at c, and we do not have it.  What
+** makes a single stand-in angle workable is that in high dimensions two
+** independent directions are almost always close to orthogonal, and the angle
+** distribution is a property of the dataset rather than of the graph or of the
+** query.  crCosTheta defaults to 0 - the limit value, which reduces this to
+** Pythagoras - and can be raised to prune harder at the cost of accuracy.
+**
+** This is the estimator from CRouting (Li et al., arXiv:2509.00365), which uses
+** it to skip distance computations during search.  Here it also replaces the
+** per-edge neighbour vectors that v3 kept in the block to answer the same
+** question, so what it buys is block size rather than CPU.
+**
+** Note this is an estimate, not a bound: the plain triangle inequality gives a
+** sound lower bound but one too loose to prune anything in high dimensions.
+*/
+static float diskAnnEstimateDistance(const DiskAnnIndex *pIndex, float distCA, float distCB){
+  float squared = distCA * distCA + distCB * distCB
+                - 2.0f * distCA * distCB * pIndex->crCosTheta;
+  /* rounding can push a degenerate triangle just below zero */
+  if( squared <= 0 ){
+    return 0;
+  }
+  return sqrt(squared);
 }
 
 void nodeBinInit(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, u64 nRowid, Vector *pVector){
@@ -475,7 +515,7 @@ u16 nodeBinEdges(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot) {
   return readLE16(pBlobSpot->pBuffer + sizeof(u64));
 }
 
-void nodeBinEdge(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot, int iEdge, u64 *pRowid, float *pDistance, Vector *pVector) {
+void nodeBinEdge(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot, int iEdge, u64 *pRowid, float *pDistance) {
   u32 distance;
   int offset = nodeEdgesMetadataOffset(pIndex);
 
@@ -483,18 +523,9 @@ void nodeBinEdge(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot, int iEdg
     assert( offset + (iEdge + 1) * edgeMetadataSize(pIndex->nFormatVersion) <= pBlobSpot->nBufferSize );
     *pRowid = readLE64(pBlobSpot->pBuffer + offset + iEdge * edgeMetadataSize(pIndex->nFormatVersion) + sizeof(u64));
   }
-  if( pIndex->nFormatVersion != VECTOR_FORMAT_V1 && pDistance != NULL ){
+  if( pDistance != NULL ){
     distance = readLE32(pBlobSpot->pBuffer + offset + iEdge * edgeMetadataSize(pIndex->nFormatVersion) + sizeof(u32));
     *pDistance = *((float*)&distance);
-  }
-  if( pVector != NULL ){
-    assert( nodeMetadataSize(pIndex->nFormatVersion) + pIndex->nNodeVectorSize + iEdge * pIndex->nEdgeVectorSize < offset );
-    vectorInitStatic(
-      pVector,
-      pIndex->nEdgeVectorType,
-      pIndex->nVectorDims,
-      pBlobSpot->pBuffer + nodeMetadataSize(pIndex->nFormatVersion) + pIndex->nNodeVectorSize + iEdge * pIndex->nEdgeVectorSize
-    );
   }
 }
 
@@ -503,7 +534,7 @@ int nodeBinEdgeFindIdx(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot, u6
   // todo: if edges will be sorted by identifiers we can use binary search here (although speed up will be visible only on pretty loaded nodes: >128 edges)
   for(i = 0; i < nEdges; i++){
     u64 edgeId;
-    nodeBinEdge(pIndex, pBlobSpot, i, &edgeId, NULL, NULL);
+    nodeBinEdge(pIndex, pBlobSpot, i, &edgeId, NULL);
     if( edgeId == nRowid ){
       return i;
     }
@@ -518,10 +549,10 @@ void nodeBinPruneEdges(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int nPru
 }
 
 // replace edge at position iReplace or add new one if iReplace == nEdges
-void nodeBinReplaceEdge(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int iReplace, u64 nRowid, float distance, Vector *pVector) {
+void nodeBinReplaceEdge(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int iReplace, u64 nRowid, float distance) {
   int nMaxEdges = nodeEdgesMaxCount(pIndex);
   int nEdges = nodeBinEdges(pIndex, pBlobSpot);
-  int edgeVectorOffset, edgeMetaOffset, itemsToMove;
+  int edgeMetaOffset;
 
   assert( 0 <= iReplace && iReplace < nMaxEdges );
   assert( 0 <= iReplace && iReplace <= nEdges );
@@ -530,13 +561,9 @@ void nodeBinReplaceEdge(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int iRe
     nEdges++;
   }
 
-  edgeVectorOffset = nodeMetadataSize(pIndex->nFormatVersion) + pIndex->nNodeVectorSize + iReplace * pIndex->nEdgeVectorSize;
   edgeMetaOffset = nodeEdgesMetadataOffset(pIndex) + iReplace * edgeMetadataSize(pIndex->nFormatVersion);
-
-  assert( edgeVectorOffset + pIndex->nEdgeVectorSize <= pBlobSpot->nBufferSize );
   assert( edgeMetaOffset + edgeMetadataSize(pIndex->nFormatVersion) <= pBlobSpot->nBufferSize );
 
-  vectorSerializeToBlob(pVector, pBlobSpot->pBuffer + edgeVectorOffset, pIndex->nEdgeVectorSize);
   writeLE32(pBlobSpot->pBuffer + edgeMetaOffset + sizeof(u32), *((u32*)&distance));
   writeLE64(pBlobSpot->pBuffer + edgeMetaOffset + sizeof(u64), nRowid);
 
@@ -546,22 +573,20 @@ void nodeBinReplaceEdge(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int iRe
 // delete edge at position iDelete by swapping it with the last edge
 void nodeBinDeleteEdge(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int iDelete) {
   int nEdges = nodeBinEdges(pIndex, pBlobSpot);
-  int edgeVectorOffset, edgeMetaOffset, lastVectorOffset, lastMetaOffset;
+  int edgeMetaOffset, lastMetaOffset;
 
   assert( 0 <= iDelete && iDelete < nEdges );
 
-  edgeVectorOffset = nodeMetadataSize(pIndex->nFormatVersion) + pIndex->nNodeVectorSize + iDelete * pIndex->nEdgeVectorSize;
-  lastVectorOffset = nodeMetadataSize(pIndex->nFormatVersion) + pIndex->nNodeVectorSize + (nEdges - 1) * pIndex->nEdgeVectorSize;
   edgeMetaOffset = nodeEdgesMetadataOffset(pIndex) + iDelete * edgeMetadataSize(pIndex->nFormatVersion);
   lastMetaOffset = nodeEdgesMetadataOffset(pIndex) + (nEdges - 1) * edgeMetadataSize(pIndex->nFormatVersion);
 
-  assert( edgeVectorOffset + pIndex->nEdgeVectorSize <= pBlobSpot->nBufferSize );
-  assert( lastVectorOffset + pIndex->nEdgeVectorSize <= pBlobSpot->nBufferSize );
   assert( edgeMetaOffset + edgeMetadataSize(pIndex->nFormatVersion) <= pBlobSpot->nBufferSize );
   assert( lastMetaOffset + edgeMetadataSize(pIndex->nFormatVersion) <= pBlobSpot->nBufferSize );
 
-  if( edgeVectorOffset < lastVectorOffset ){
-    memmove(pBlobSpot->pBuffer + edgeVectorOffset, pBlobSpot->pBuffer + lastVectorOffset, pIndex->nEdgeVectorSize);
+  /* fill the hole with the last edge; the old v3 code keyed this on the vector
+  ** offsets, which meant the same thing only because both arrays were indexed
+  ** by edge position */
+  if( iDelete < nEdges - 1 ){
     memmove(pBlobSpot->pBuffer + edgeMetaOffset, pBlobSpot->pBuffer + lastMetaOffset, edgeMetadataSize(pIndex->nFormatVersion));
   }
 
@@ -583,9 +608,8 @@ void nodeBinDebug(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot) {
   DiskAnnTrace(("  nEdges=%d, nMaxEdges=%d, vector=", nEdges, nMaxEdges));
   vectorDump(&vector);
   for(i = 0; i < nEdges; i++){
-    nodeBinEdge(pIndex, pBlobSpot, i, &nRowid, &distance, &vector);
-    DiskAnnTrace(("  to=%lld, distance=%f, vector=", nRowid, distance));
-    vectorDump(&vector);
+    nodeBinEdge(pIndex, pBlobSpot, i, &nRowid, &distance);
+    DiskAnnTrace(("  to=%lld, distance=%f\n", nRowid, distance));
   }
 #endif
 }
@@ -1335,7 +1359,7 @@ static int diskAnnReplaceEdgeIdx(
   float *pNodeToNew
 ) {
   int i, nEdges, nMaxEdges, iReplace = -1;
-  Vector nodeVector, edgeVector;
+  Vector nodeVector;
   float nodeToNew, nodeToReplace;
 
   nEdges = nodeBinEdges(pIndex, pNodeBlob);
@@ -1343,25 +1367,26 @@ static int diskAnnReplaceEdgeIdx(
   nodeBinVector(pIndex, pNodeBlob, &nodeVector);
   loadVectorPair(pPlaceholder, &nodeVector);
 
-  // we need to evaluate potentially approximate distance here in order to correctly compare it with edge distances
-  nodeToNew = diskAnnVectorDistance(pIndex, pPlaceholder->pEdge, pNewVector->pEdge);
+  /* Both operands are exact: v4 stores no compressed neighbour vectors, so the
+  ** distances in the block are exact too and there is nothing to stay
+  ** consistent with by deliberately degrading this one. */
+  nodeToNew = diskAnnVectorDistance(pIndex, pPlaceholder->pNode, pNewVector->pNode);
   *pNodeToNew = nodeToNew;
 
   for(i = nEdges - 1; i >= 0; i--){
     u64 edgeRowid;
     float edgeToNew, nodeToEdge;
 
-    nodeBinEdge(pIndex, pNodeBlob, i, &edgeRowid, &nodeToEdge, &edgeVector);
+    nodeBinEdge(pIndex, pNodeBlob, i, &edgeRowid, &nodeToEdge);
     if( edgeRowid == newRowid ){
       // deletes can leave "zombie" edges in the graph and we must override them and not store duplicate edges in the node
       return i;
     }
 
-    if( pIndex->nFormatVersion == VECTOR_FORMAT_V1 ){
-      nodeToEdge = diskAnnVectorDistance(pIndex, pPlaceholder->pEdge, &edgeVector);
-    }
-
-    edgeToNew = diskAnnVectorDistance(pIndex, &edgeVector, pNewVector->pEdge);
+    /* dist(edge, new) is the one side of triangle (node, edge, new) we do not
+    ** have: it would need the edge's own vector, which no longer lives here.
+    ** Estimate it from the two sides that meet at the node. */
+    edgeToNew = diskAnnEstimateDistance(pIndex, nodeToEdge, nodeToNew);
     if( nodeToNew > pIndex->pruningAlpha * edgeToNew ){
       return -1;
     }
@@ -1381,8 +1406,9 @@ static int diskAnnReplaceEdgeIdx(
 // no need to check for other pairs as we checked them on previous insertions
 static void diskAnnPruneEdges(const DiskAnnIndex *pIndex, BlobSpot *pNodeBlob, int iInserted, VectorPair *pPlaceholder) {
   int i, s, nEdges;
-  Vector nodeVector, hintEdgeVector;
+  Vector nodeVector;
   u64 hintRowid;
+  float nodeToHint;
 
   nodeBinVector(pIndex, pNodeBlob, &nodeVector);
   loadVectorPair(pPlaceholder, &nodeVector);
@@ -1396,25 +1422,23 @@ static void diskAnnPruneEdges(const DiskAnnIndex *pIndex, BlobSpot *pNodeBlob, i
   nodeBinDebug(pIndex, pNodeBlob);
 #endif
 
-  nodeBinEdge(pIndex, pNodeBlob, iInserted, &hintRowid, NULL, &hintEdgeVector);
+  nodeBinEdge(pIndex, pNodeBlob, iInserted, &hintRowid, &nodeToHint);
 
   // remove edges which is no longer interesting due to the addition of iInserted
   i = 0;
   while( i < nEdges ){
-    Vector edgeVector;
     float nodeToEdge, hintToEdge;
     u64 edgeRowid;
-    nodeBinEdge(pIndex, pNodeBlob, i, &edgeRowid, &nodeToEdge, &edgeVector);
+    nodeBinEdge(pIndex, pNodeBlob, i, &edgeRowid, &nodeToEdge);
 
     if( hintRowid == edgeRowid ){
       i++;
       continue;
     }
-    if( pIndex->nFormatVersion == VECTOR_FORMAT_V1 ){
-      nodeToEdge = diskAnnVectorDistance(pIndex, pPlaceholder->pEdge, &edgeVector);
-    }
 
-    hintToEdge = diskAnnVectorDistance(pIndex, &hintEdgeVector, &edgeVector);
+    /* Both the hint and this edge are neighbours of the node, so the node is
+    ** again the common vertex and both legs are stored in the block. */
+    hintToEdge = diskAnnEstimateDistance(pIndex, nodeToHint, nodeToEdge);
     if( nodeToEdge > pIndex->pruningAlpha * hintToEdge ){
       nodeBinDeleteEdge(pIndex, pNodeBlob, i);
       nEdges--;
@@ -1515,25 +1539,30 @@ static int diskAnnSearchInternal(DiskAnnIndex *pIndex, DiskAnnSearchCtx *pCtx, u
     nodeBinVector(pIndex, pCandidateBlob, &vCandidate);
     nEdges = nodeBinEdges(pIndex, pCandidateBlob);
 
-    // if pNodeQuery != pEdgeQuery then distance from aDistances is approximate and we must recalculate it
-    if( pCtx->query.pNode != pCtx->query.pEdge ){
-      distance = diskAnnVectorDistance(pIndex, &vCandidate, pCtx->query.pNode);
-    }
+    /* The distance this candidate was queued with is an estimate, and from here
+    ** it is used twice as an exact quantity: as the candidate's own score and as
+    ** one leg of the triangle that ranks its neighbours.  Recompute it now that
+    ** we hold the candidate's own vector - this is the one exact distance the
+    ** search pays per visited node, and the reason the estimate never compounds
+    ** along a path. */
+    distance = diskAnnVectorDistance(pIndex, &vCandidate, pCtx->query.pNode);
 
     diskAnnSearchCtxMarkVisited(pCtx, pCandidate, distance);
 
     for(i = 0; i < nEdges; i++){
       u64 edgeRowid;
-      Vector edgeVector;
-      float edgeDistance;
+      float edgeDistance, candidateToEdge;
       int iInsert;
       DiskAnnNode *pNewCandidate;
-      nodeBinEdge(pIndex, pCandidateBlob, i, &edgeRowid, NULL, &edgeVector);
+      nodeBinEdge(pIndex, pCandidateBlob, i, &edgeRowid, &candidateToEdge);
       if( diskAnnSearchCtxIsVisited(pCtx, edgeRowid) || diskAnnSearchCtxHasCandidate(pCtx, edgeRowid) ){
         continue;
       }
 
-      edgeDistance = diskAnnVectorDistance(pIndex, pCtx->query.pEdge, &edgeVector);
+      /* Routing: rank the neighbour without reading it.  The candidate we are
+      ** standing on is the common vertex - we just measured our distance to the
+      ** query, and its distance to this neighbour is in the block. */
+      edgeDistance = diskAnnEstimateDistance(pIndex, candidateToEdge, distance);
       iInsert = diskAnnSearchCtxShouldAddCandidate(pIndex, pCtx, edgeDistance);
       if( iInsert < 0 ){
         continue;
@@ -1734,7 +1763,7 @@ int diskAnnInsert(
     if( iReplace == -1 ){
       continue;
     }
-    nodeBinReplaceEdge(pIndex, pBlobSpot, iReplace, pVisited->nRowid, nodeToNew, vCandidate.pEdge);
+    nodeBinReplaceEdge(pIndex, pBlobSpot, iReplace, pVisited->nRowid, nodeToNew);
     diskAnnPruneEdges(pIndex, pBlobSpot, iReplace, &vInsert);
   }
 
@@ -1748,7 +1777,7 @@ int diskAnnInsert(
     if( iReplace == -1 ){
       continue;
     }
-    nodeBinReplaceEdge(pIndex, pVisited->pBlobSpot, iReplace, nNewRowid, nodeToNew, vInsert.pEdge);
+    nodeBinReplaceEdge(pIndex, pVisited->pBlobSpot, iReplace, nNewRowid, nodeToNew);
     diskAnnPruneEdges(pIndex, pVisited->pBlobSpot, iReplace, &vCandidate);
 
     rc = blobSpotFlush(pIndex, pVisited->pBlobSpot);
@@ -1821,7 +1850,7 @@ int diskAnnDelete(
   nNeighbours = nodeBinEdges(pIndex, pNodeBlob);
   for(i = 0; i < nNeighbours; i++){
     u64 edgeRowid;
-    nodeBinEdge(pIndex, pNodeBlob, i, &edgeRowid, NULL, NULL);
+    nodeBinEdge(pIndex, pNodeBlob, i, &edgeRowid, NULL);
     rc = blobSpotReload(pIndex, pEdgeBlob, edgeRowid, pIndex->nBlockSize);
     if( rc == DISKANN_ROW_NOT_FOUND ){
       continue;
@@ -1913,6 +1942,17 @@ int diskAnnOpenIndex(
   }
   if( pIndex->searchL == 0 ){
     pIndex->searchL = VECTOR_SEARCH_L_DEFAULT;
+  }
+  /* 0 is both the "unset" placeholder and the value we want by default, so
+  ** there is no defaulting to do - the limit angle is orthogonal. */
+  pIndex->crCosTheta = vectorIdxParamsGetF64(pParams, VECTOR_CROUTING_COS_PARAM_ID);
+
+  /* Blocks written before v4 carry an array of neighbour vectors between the
+  ** node vector and the edge metadata.  This build computes offsets without it,
+  ** so reading such an index would silently return garbage edges. */
+  if( !VECTOR_FORMAT_NO_EDGE_VECTOR(pIndex->nFormatVersion) ){
+    diskAnnCloseIndex(pIndex);
+    return SQLITE_ERROR;
   }
   pIndex->nNodeVectorSize = vectorDataSize(pIndex->nNodeVectorType, pIndex->nVectorDims);
 

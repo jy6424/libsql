@@ -416,6 +416,7 @@ static struct VectorParamName VECTOR_PARAM_NAMES[] = {
   { "search_l",           VECTOR_SEARCH_L_PARAM_ID,      1, 0, 0 },
   { "insert_l",           VECTOR_INSERT_L_PARAM_ID,      1, 0, 0 },
   { "max_neighbors",      VECTOR_MAX_NEIGHBORS_PARAM_ID, 1, 0, 0 },
+  { "crouting_cos",       VECTOR_CROUTING_COS_PARAM_ID,  2, 0, 0 },
 };
 
 static int parseVectorIdxParam(const char *zParam, VectorIdxParams *pParams, const char **pErrMsg) {
