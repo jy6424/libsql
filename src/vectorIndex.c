@@ -433,6 +433,7 @@ static struct VectorParamName VECTOR_PARAM_NAMES[] = {
   { "max_neighbors",      VECTOR_MAX_NEIGHBORS_PARAM_ID, 1, 0, 0 },
   { "crouting_cos",       VECTOR_CROUTING_COS_PARAM_ID,  2, 0, 0 },
   { "simhash_bits",       VECTOR_SIMHASH_BITS_PARAM_ID,  1, 0, 0 },
+  { "pivots",             VECTOR_PIVOTS_PARAM_ID,        1, 0, 0 },
 };
 
 static int parseVectorIdxParam(const char *zParam, VectorIdxParams *pParams, const char **pErrMsg) {

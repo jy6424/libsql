@@ -34,8 +34,11 @@ struct DiskAnnIndex {
                        ** side of a distance triangle; see diskAnnEstimateDistance() */
   int nHashBits;       /* SimHash bits kept per edge; 0 disables the hash */
   int nHashBytes;      /* (nHashBits + 7) / 8 */
-  float *aProj;        /* nHashBits * nVectorDims random hyperplanes, or NULL.
-                       ** O(bits * dims) and independent of the row count */
+  int nPivots;         /* pivots measured against on each edge; 0 disables them */
+  float *aProj;        /* nHashBits (or nPivots) * nVectorDims random directions,
+                       ** or NULL.  O(terms * dims) and independent of the row
+                       ** count, so it is not a per-row table */
+  Vector *aPivot;      /* nPivots views onto aProj, for the distance function */
 
   int nReads;
   int nWrites;
@@ -194,11 +197,29 @@ typedef u8 MetricType;
  * 0 disables the hash and leaves routing on the distance estimate alone.
 */
 #define VECTOR_SIMHASH_BITS_PARAM_ID        13
-#define VECTOR_SIMHASH_BITS_DEFAULT         64
+#define VECTOR_SIMHASH_BITS_DEFAULT         0
 #define VECTOR_SIMHASH_BITS_MAX             512
 
+/*
+ * Pivots whose distance to a neighbour is stored on the edge (v4+).
+ *
+ * The distance estimate fails to separate a node's neighbours because it has
+ * only one varying quantity to work with, dist(c,n): the node itself is the
+ * only reference point.  Measuring every neighbour against a few more fixed
+ * points instead gives each one coordinates, and the query has coordinates in
+ * the same frame, so direction survives.  This is pivot-based metric indexing.
+ *
+ * Unlike a neighbour vector or a one-bit-per-dimension code, the cost is 4
+ * bytes per pivot whatever the dimension.
+ *
+ * 0 leaves routing on the single-reference estimate.
+*/
+#define VECTOR_PIVOTS_PARAM_ID              14
+#define VECTOR_PIVOTS_DEFAULT               4
+#define VECTOR_PIVOTS_MAX                   32
+
 /* total amount of vector index parameters */
-#define VECTOR_PARAM_IDS_COUNT              13
+#define VECTOR_PARAM_IDS_COUNT              14
 
 /*
  * Vector index parameters are stored in simple binary format (1 byte tag + 8 byte u64 integer / f64 float)
