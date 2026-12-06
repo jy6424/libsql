@@ -6961,7 +6961,12 @@ static int allocateBtreePage(
     */
     int bNoContent = (0==IfNotOmitAV(pBt->bDoTruncate))? PAGER_GET_NOCONTENT:0;
 
-    rc = sqlite3PagerWrite(pBt->pPage1->pDbPage);
+    /* All this branch does to page 1 is bump the in-header database size at
+    ** offset 28, below.  Saying so is worth the trouble: the file grows on
+    ** almost every transaction, so taking the default here put a full page 1
+    ** image in the log for four changed bytes - measured at 16% of every
+    ** whole page the log carried. */
+    rc = sqlite3PagerWriteRange(pBt->pPage1->pDbPage, 28, 4);
     if( rc ) return rc;
     pBt->nPage++;
     if( pBt->nPage==PENDING_BYTE_PAGE(pBt) ) pBt->nPage++;

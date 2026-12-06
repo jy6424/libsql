@@ -21,6 +21,11 @@
 #ifndef SQLITE_OMIT_DISKIO
 #include "sqliteInt.h"
 #include "wal.h"
+#if SQLITE_OS_UNIX
+/* dladdr(), for turning the return addresses the whole-page census collects
+** into image offsets.  Diagnostics only - see pagerWholeSiteReport(). */
+# include <dlfcn.h>
+#endif
 
 
 /******************* NOTES ON THE DESIGN OF THE PAGER ************************
@@ -663,11 +668,13 @@ struct PagerSavepoint {
 #ifndef SQLITE_OMIT_WAL
 static int pagerWriteImpl(PgHdr*);
 static void pagerDeltaWhole(Pager*, PgHdr*);
+static void pagerDeltaWholeFrom(Pager*, PgHdr*, void*, const char*);
 static void pagerDeltaRange(Pager*, PgHdr*, int, int);
 static void pagerDeltaClear(Pager*);
 static void pagerPageRestored(Pager*, PgHdr*);
 #else
 # define pagerDeltaWhole(A,B)
+# define pagerDeltaWholeFrom(A,B,C,D)
 # define pagerDeltaRange(A,B,C,D)
 # define pagerDeltaClear(A)
 # define pagerPageRestored(A,B)
@@ -3416,8 +3423,98 @@ static struct PagerPlogStat {
   u64 nUncovered;             /* whole because a change went undescribed */
 } pagerPlogStat;
 
+/*
+** Attribution for whole-page declarations (LIBSQL_PLOG_WHOLESITE=1).
+**
+** A whole page is the most expensive frame the log can carry, and a page
+** becomes whole at one identifiable moment: the first pagerDeltaWhole() of
+** the transaction.  The routine that asked for it is the one whose write
+** went undeclared, so counting that transition against its return address
+** says where the log's bytes come from - which is the only way to know
+** which of the remaining sqlite3PagerWrite() call sites are worth
+** converting.
+**
+** Sites are keyed by (return address, entry point).  A zero address means
+** the declaration came from inside the pager, where the label alone says
+** which path it was.
+**
+** Addresses print as offsets into the image holding them, which is what
+** atos wants:   atos -o ./benchtest -offset 0x1234
+*/
+#define PAGER_WSITE_N 128
+static struct PagerWholeSite {
+  void *pSite;                /* Return address of the routine responsible */
+  const char *zWhich;         /* Entry point it came through */
+  u64 n;                      /* Pages it turned whole */
+} pagerWholeSite[PAGER_WSITE_N];
+static int pagerNWholeSite = 0;
+static int pagerWholeSiteState = 0;   /* 0 unread, 1 on, 2 off */
+
+static int pagerWholeSiteOn(void){
+  if( pagerWholeSiteState==0 ){
+    const char *z = getenv("LIBSQL_PLOG_WHOLESITE");
+    pagerWholeSiteState = (z!=0 && z[0]!=0 && z[0]!='0') ? 1 : 2;
+  }
+  return pagerWholeSiteState==1;
+}
+
+static void pagerWholeSiteNote(void *pSite, const char *zWhich){
+  int i;
+  if( !pagerWholeSiteOn() ) return;
+  for(i=0; i<pagerNWholeSite; i++){
+    if( pagerWholeSite[i].pSite==pSite && pagerWholeSite[i].zWhich==zWhich ){
+      pagerWholeSite[i].n++;
+      return;
+    }
+  }
+  /* More distinct sites than this would mean the census is not telling us
+  ** anything a few of them do not already say.  Drop the rest. */
+  if( pagerNWholeSite==PAGER_WSITE_N ) return;
+  pagerWholeSite[i].pSite = pSite;
+  pagerWholeSite[i].zWhich = zWhich;
+  pagerWholeSite[i].n = 1;
+  pagerNWholeSite++;
+}
+
+static void pagerWholeSiteReport(void){
+  int i, j;
+  u64 nTotal = 0;
+  if( !pagerWholeSiteOn() || pagerNWholeSite==0 ) return;
+  for(i=0; i<pagerNWholeSite; i++) nTotal += pagerWholeSite[i].n;
+  /* Few enough sites that an insertion sort is the whole story. */
+  for(i=1; i<pagerNWholeSite; i++){
+    struct PagerWholeSite t = pagerWholeSite[i];
+    for(j=i; j>0 && pagerWholeSite[j-1].n < t.n; j--){
+      pagerWholeSite[j] = pagerWholeSite[j-1];
+    }
+    pagerWholeSite[j] = t;
+  }
+  fprintf(stderr, "plog-whole: sites=%d  pages=%llu\n",
+          pagerNWholeSite, (unsigned long long)nTotal);
+  for(i=0; i<pagerNWholeSite; i++){
+    struct PagerWholeSite *p = &pagerWholeSite[i];
+    unsigned long long iOff = (unsigned long long)(uintptr_t)p->pSite;
+    const char *zNear = "";
+#if SQLITE_OS_UNIX
+    Dl_info info;
+    /* dli_sname is the nearest *exported* symbol, so for a static routine it
+    ** names the one before it.  Printed with a ~ to say so; the offset is
+    ** what to hand atos when the name is not enough. */
+    if( p->pSite && dladdr(p->pSite, &info) && info.dli_fbase ){
+      iOff = (unsigned long long)((char*)p->pSite - (char*)info.dli_fbase);
+      if( info.dli_sname ) zNear = info.dli_sname;
+    }
+#endif
+    fprintf(stderr, "            %-8s 0x%-9llx %8llu  %5.1f%%  ~%s\n",
+            p->zWhich, iOff, (unsigned long long)p->n,
+            100.0*p->n/(double)nTotal, zNear);
+  }
+  fflush(stderr);
+}
+
 static void pagerPlogReport(void){
   struct PagerPlogStat *p = &pagerPlogStat;
+  pagerWholeSiteReport();
   if( p->nPage==0 ) return;
   fprintf(stderr,
     "plog-decl: pages=%llu  ranges=%llu  whole=%llu (%.1f%%)  overflow=%llu"
@@ -3828,7 +3925,7 @@ static void pagerOpCompact(Pager *pPager){
       /* Could not be moved, so nothing describes this page any more. */
       p->plogNOp = 0;
       p->plogOpBytes = 0;
-      pagerDeltaWhole(pPager, p);
+      pagerDeltaWholeFrom(pPager, p, 0, "OpMove");
     }
   }
   memcpy(pPager->aOpArena, aNew, nNew);
@@ -4200,13 +4297,14 @@ void sqlite3PagerFrameWritten(DbPage *pPg){
 */
 int sqlite3PagerWriteWhole(DbPage *pPg){
   Pager *pPager = pPg->pPager;
+  void *pSite = __builtin_return_address(0);
   int rc;
   if( pPg->pCache==0 ) return SQLITE_OK;      /* a page being replayed */
   rc = pagerWriteImpl(pPg);
   if( rc!=SQLITE_OK ) return rc;
   pagerPreImage(pPager, pPg);
-  pagerPlogNoteCaller(pPg, __builtin_return_address(0), "Whole");
-  pagerDeltaWhole(pPager, pPg);
+  pagerPlogNoteCaller(pPg, pSite, "Whole");
+  pagerDeltaWholeFrom(pPager, pPg, pSite, "Whole");
   return SQLITE_OK;
 }
 
@@ -4220,12 +4318,13 @@ int sqlite3PagerWriteWhole(DbPage *pPg){
 */
 int sqlite3PagerWriteOp(DbPage *pPg, const unsigned char *aRec, int nRec){
   Pager *pPager = pPg->pPager;
+  void *pSite = __builtin_return_address(0);
   int rc = pagerWriteImpl(pPg);
   if( rc!=SQLITE_OK ) return rc;
   pagerPreImage(pPager, pPg);
-  pagerPlogNoteCaller(pPg, __builtin_return_address(0), "Op");
+  pagerPlogNoteCaller(pPg, pSite, "Op");
   if( !pagerUseWal(pPager) || !pagerPlogEnabled() || !pagerPlogOpsOn(pPager) ){
-    pagerDeltaWhole(pPager, pPg);
+    pagerDeltaWholeFrom(pPager, pPg, pSite, "OpOff");
     return SQLITE_OK;
   }
   pagerDeltaOpen(pPager, pPg);
@@ -4237,7 +4336,7 @@ int sqlite3PagerWriteOp(DbPage *pPg, const unsigned char *aRec, int nRec){
    || pagerOpAppend(pPager, pPg, aRec, nRec)!=SQLITE_OK
   ){
     pagerPlogStat.nOpOverflow++;
-    pagerDeltaWhole(pPager, pPg);
+    pagerDeltaWholeFrom(pPager, pPg, pSite, "OpFull");
   }else{
     pagerPlogStat.nOp++;
   }
@@ -4248,13 +4347,22 @@ int sqlite3PagerWriteOp(DbPage *pPg, const unsigned char *aRec, int nRec){
 ** pPg was modified without saying where, so the whole page has to be logged.
 ** Sticky: declared ranges are ignored for the rest of the transaction.
 */
-static void pagerDeltaWhole(Pager *pPager, PgHdr *pPg){
+static void pagerDeltaWholeFrom(
+  Pager *pPager,
+  PgHdr *pPg,
+  void *pSite,                 /* Routine responsible, or 0 if internal */
+  const char *zWhich           /* Path it came through */
+){
   if( !pagerUseWal(pPager) || !pagerPlogEnabled() ) return;
   pagerDeltaOpen(pPager, pPg);
   if( pPg->plogWhole ) return;
   pPg->plogWhole = 1;
   pPg->plogNRange = 0;
   pagerPlogStat.nWhole++;
+  pagerWholeSiteNote(pSite, zWhich);
+}
+static void pagerDeltaWhole(Pager *pPager, PgHdr *pPg){
+  pagerDeltaWholeFrom(pPager, pPg, 0, "pager");
 }
 
 /*
@@ -4274,7 +4382,8 @@ static void pagerDeltaRange(Pager *pPager, PgHdr *pPg, int iOff, int nByte){
   if( iOff<0 || nByte<=0 || iOff+nByte>pPager->pageSize
    || iOff>0xffff || nByte>0xffff
   ){
-    pagerDeltaWhole(pPager, pPg);     /* cannot describe it: log it all */
+    /* cannot describe it: log it all */
+    pagerDeltaWholeFrom(pPager, pPg, 0, "RangeBad");
     return;
   }
   pagerDeltaOpen(pPager, pPg);
@@ -4301,7 +4410,7 @@ static void pagerDeltaRange(Pager *pPager, PgHdr *pPg, int iOff, int nByte){
     }
   }else if( n==PAGER_PLOG_MAXRANGE ){
     pagerPlogStat.nOverflow++;
-    pagerDeltaWhole(pPager, pPg);
+    pagerDeltaWholeFrom(pPager, pPg, 0, "RangeFull");
     return;
   }else{
     memmove(&a[2*(i+1)], &a[2*i], (n-i)*2*sizeof(a[0]));
@@ -4335,7 +4444,7 @@ static void pagerPageRestored(Pager *pPager, PgHdr *pPg){
   pPg->plogOpBytes = 0;
   pPg->plogNRange = 0;
   pPg->plogWhole = 0;              /* so the whole page is counted below */
-  pagerDeltaWhole(pPager, pPg);
+  pagerDeltaWholeFrom(pPager, pPg, 0, "Restored");
 #ifdef LIBSQL_PLOG_VERIFY
   /* The restored content is what the next frame builds on. */
   pPg->plogPreImg = 0;
@@ -6464,9 +6573,14 @@ static int pagerWalFrames(
 
   if( pList->pgno==1 ){
     pager_write_changecounter(pList);
-    /* That wrote into the page after the declarations for it were made, so
-    ** page 1 has to reach the log whole. */
-    pagerDeltaWhole(pPager, pList);
+    /* That wrote into the page after the declarations for it were made,
+    ** which is harmless: a range names bytes, and the bytes are taken from
+    ** the page when the frame is assembled.  So the two fields it touched -
+    ** the change counter at 24, and the version number with the counter it
+    ** is valid for at 92..99 - can be declared here, after the fact, rather
+    ** than giving up and sending all of page 1. */
+    pagerDeltaRange(pPager, pList, 24, 4);
+    pagerDeltaRange(pPager, pList, 92, 8);
   }
 
   /* Hand the log a slot to stamp a page LSN into.  Only the pager knows how
@@ -9605,6 +9719,7 @@ static int pagerWriteImpl(PgHdr *pPg){
 ** cannot describe its write uses it.
 */
 int sqlite3PagerWrite(PgHdr *pPg){
+  void *pSite = __builtin_return_address(0);
   int rc;
   /* A page detached from the pager, being rebuilt by log replay, is
   ** writeable by construction and has no pager to ask.  The btree routines
@@ -9614,7 +9729,7 @@ int sqlite3PagerWrite(PgHdr *pPg){
   rc = pagerWriteImpl(pPg);
   if( rc!=SQLITE_OK ) return rc;
   pagerPreImage(pPg->pPager, pPg);
-  pagerPlogNoteCaller(pPg, __builtin_return_address(0), "Write");
+  pagerPlogNoteCaller(pPg, pSite, "Write");
   /* Making a page writeable says nothing about what will be done to it, so
   ** assume the worst and send the whole page.  Every caller that can describe
   ** its write has somewhere better to go: sqlite3PagerWriteRange() for a byte
@@ -9627,7 +9742,7 @@ int sqlite3PagerWrite(PgHdr *pPg){
   ** theory that every routine modifying a page declares what it did; the
   ** freelist in allocateBtreePage() did not, and the deltas it produced were
   ** silently wrong.  Correctness here must not rest on an exhaustive audit. */
-  pagerDeltaWhole(pPg->pPager, pPg);
+  pagerDeltaWholeFrom(pPg->pPager, pPg, pSite, "Write");
   return rc;
 }
 
@@ -9641,12 +9756,13 @@ int sqlite3PagerWrite(PgHdr *pPg){
 ** this is the same as sqlite3PagerWrite().
 */
 int sqlite3PagerWriteDelta(PgHdr *pPg){
+  void *pSite = __builtin_return_address(0);
   int rc;
   if( pPg->pCache==0 ) return SQLITE_OK;      /* a page being replayed */
   rc = pagerWriteImpl(pPg);
   if( rc!=SQLITE_OK ) return rc;
   pagerPreImage(pPg->pPager, pPg);
-  pagerPlogNoteCaller(pPg, __builtin_return_address(0), "Delta");
+  pagerPlogNoteCaller(pPg, pSite, "Delta");
 #ifndef SQLITE_OMIT_WAL
   /* btree.c makes a page writeable before it runs the routine that will
   ** describe the change, so marking it whole here would defeat the record
@@ -9657,7 +9773,7 @@ int sqlite3PagerWriteDelta(PgHdr *pPg){
   if( !pagerPlogOpsOn(pPg->pPager) )
 #endif
   {
-    pagerDeltaWhole(pPg->pPager, pPg);
+    pagerDeltaWholeFrom(pPg->pPager, pPg, pSite, "Delta");
   }
   return rc;
 }
