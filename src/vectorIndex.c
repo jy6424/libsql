@@ -74,6 +74,21 @@ u64 vectorIdxParamsGetU64(const VectorIdxParams *pParams, char tag) {
   return value;
 }
 
+/*
+** Whether a parameter was set at all.  0 is the "unset" placeholder for every
+** other parameter, but a bit count of zero is a meaningful request, so that
+** case needs to tell the two apart.
+*/
+int vectorIdxParamsHas(const VectorIdxParams *pParams, char tag) {
+  int i;
+  for (i = 0; i + 9 <= pParams->nBinSize; i += 9){
+    if( pParams->pBinBuf[i] == tag ){
+      return 1;
+    }
+  }
+  return 0;
+}
+
 int vectorIdxParamsPutU64(VectorIdxParams *pParams, char tag, u64 value) {
   int i;
   if( pParams->nBinSize + 9 > VECTOR_INDEX_PARAMS_BUF_SIZE ){
@@ -417,6 +432,7 @@ static struct VectorParamName VECTOR_PARAM_NAMES[] = {
   { "insert_l",           VECTOR_INSERT_L_PARAM_ID,      1, 0, 0 },
   { "max_neighbors",      VECTOR_MAX_NEIGHBORS_PARAM_ID, 1, 0, 0 },
   { "crouting_cos",       VECTOR_CROUTING_COS_PARAM_ID,  2, 0, 0 },
+  { "simhash_bits",       VECTOR_SIMHASH_BITS_PARAM_ID,  1, 0, 0 },
 };
 
 static int parseVectorIdxParam(const char *zParam, VectorIdxParams *pParams, const char **pErrMsg) {

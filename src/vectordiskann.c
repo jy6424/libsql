@@ -226,6 +226,7 @@ struct DiskAnnNode {
 */
 struct DiskAnnSearchCtx {
   VectorPair query;             /* initial query vector; user query for SELECT and row vector for INSERT */
+  u8 *aQueryHash;               /* SimHash of the query, or NULL when hashes are off */
   DiskAnnNode **aCandidates;    /* array of unvisited candidates ordered by distance (possibly approximate) to the query (ascending) */
   float *aDistances;            /* array of distances (possible approximate) to the query vector */
   unsigned int nCandidates;     /* current size of aCandidates/aDistances arrays */
@@ -431,14 +432,22 @@ int edgeMetadataSize(int nFormatVersion){
   return (sizeof(u64) + sizeof(u64));
 }
 
-int nodeEdgeOverhead(int nFormatVersion, int nEdgeVectorSize){
-  /* From v4 an edge costs only its metadata: the neighbour's rowid and the
-  ** distance to it.  That is the whole point of the format - at 128 float32
-  ** dimensions it takes an edge from 136+16 bytes down to 16. */
-  if( VECTOR_FORMAT_NO_EDGE_VECTOR(nFormatVersion) ){
-    return edgeMetadataSize(nFormatVersion);
+/*
+** Bytes an edge costs in a node block: its metadata plus whatever per-edge
+** payload the format keeps about the neighbour.  Up to v3 that payload is a
+** copy of the neighbour's vector; from v4 it is a SimHash, which is a fixed
+** size rather than one that grows with dimension.
+*/
+int nodeEdgeOverhead(int nFormatVersion, int nEdgePayload){
+  return nEdgePayload + edgeMetadataSize(nFormatVersion);
+}
+
+/* the per-edge payload this index keeps */
+static int diskAnnEdgePayload(const DiskAnnIndex *pIndex){
+  if( VECTOR_FORMAT_NO_EDGE_VECTOR(pIndex->nFormatVersion) ){
+    return pIndex->nHashBytes;
   }
-  return nEdgeVectorSize + edgeMetadataSize(nFormatVersion);
+  return pIndex->nEdgeVectorSize;
 }
 
 int nodeOverhead(int nFormatVersion, int nNodeVectorSize){
@@ -446,22 +455,35 @@ int nodeOverhead(int nFormatVersion, int nNodeVectorSize){
 }
 
 int nodeEdgesMaxCount(const DiskAnnIndex *pIndex){
-  unsigned int nMaxEdges = (pIndex->nBlockSize - nodeOverhead(pIndex->nFormatVersion, pIndex->nNodeVectorSize)) / nodeEdgeOverhead(pIndex->nFormatVersion, pIndex->nEdgeVectorSize);
+  unsigned int nMaxEdges = (pIndex->nBlockSize - nodeOverhead(pIndex->nFormatVersion, pIndex->nNodeVectorSize)) / nodeEdgeOverhead(pIndex->nFormatVersion, diskAnnEdgePayload(pIndex));
   assert( nMaxEdges > 0);
   return nMaxEdges;
 }
 
-int nodeEdgesMetadataOffset(const DiskAnnIndex *pIndex){
-  unsigned int offset;
-  unsigned int nMaxEdges;
+/* start of the per-edge payload array entry, whatever the payload is */
+static int nodeEdgePayloadOffset(const DiskAnnIndex *pIndex, int iEdge){
+  return nodeMetadataSize(pIndex->nFormatVersion) + pIndex->nNodeVectorSize
+       + iEdge * diskAnnEdgePayload(pIndex);
+}
 
-  offset = nodeMetadataSize(pIndex->nFormatVersion) + pIndex->nNodeVectorSize;
-  if( !VECTOR_FORMAT_NO_EDGE_VECTOR(pIndex->nFormatVersion) ){
-    nMaxEdges = nodeEdgesMaxCount(pIndex);
-    offset += nMaxEdges * pIndex->nEdgeVectorSize;
-  }
+int nodeEdgesMetadataOffset(const DiskAnnIndex *pIndex){
+  unsigned int offset = nodeEdgePayloadOffset(pIndex, nodeEdgesMaxCount(pIndex));
   assert( offset <= pIndex->nBlockSize );
   return offset;
+}
+
+/*
+** The SimHash this index keeps about an edge's neighbour, or NULL when hashes
+** are disabled.  It lives in the node's own block, so reading it costs nothing
+** on top of the read that brought the node in - which is the whole reason it
+** is replicated per edge rather than kept once per node.
+*/
+const u8 *nodeBinEdgeHash(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot, int iEdge){
+  if( pIndex->nHashBytes == 0 ){
+    return NULL;
+  }
+  assert( nodeEdgePayloadOffset(pIndex, iEdge + 1) <= pBlobSpot->nBufferSize );
+  return pBlobSpot->pBuffer + nodeEdgePayloadOffset(pIndex, iEdge);
 }
 
 /*
@@ -490,6 +512,117 @@ int nodeEdgesMetadataOffset(const DiskAnnIndex *pIndex){
 ** back collapses to d(a,b) = d(c,a) + d(c,b) - 2*sqrt(d(c,a)*d(c,b))*cosTheta,
 ** which at the default angle is just the sum.
 */
+/*
+** Fill the index's random hyperplanes.  They must be identical for every node
+** and every query of an index, so they come from a fixed seed rather than from
+** the system generator, and are regenerated on each open instead of stored.
+**
+** The size is nHashBits * nVectorDims floats - 32 KB at 64 bits and 128
+** dimensions - and does not grow with the number of rows, so this does not
+** reintroduce the per-row table that keeping vectors out of memory avoids.
+*/
+static int diskAnnProjInit(DiskAnnIndex *pIndex){
+  u64 seed = 0x9E3779B97F4A7C15ULL;
+  int i, n;
+
+  if( pIndex->nHashBits == 0 ){
+    pIndex->aProj = NULL;
+    return SQLITE_OK;
+  }
+  n = pIndex->nHashBits * pIndex->nVectorDims;
+  pIndex->aProj = sqlite3_malloc64(sizeof(float) * (u64)n);
+  if( pIndex->aProj == NULL ){
+    return SQLITE_NOMEM_BKPT;
+  }
+  /* Box-Muller over a splitmix64 stream.  Gaussian rather than uniform because
+  ** the hash's guarantee - that a hyperplane separates two vectors with
+  ** probability angle/pi - needs directions drawn uniformly on the sphere. */
+  for(i = 0; i < n; i += 2){
+    double u1, u2, r, theta;
+    u64 z;
+
+    seed += 0x9E3779B97F4A7C15ULL;
+    z = seed;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    u1 = ((z >> 11) + 1.0) / 9007199254740994.0;  /* (0,1) */
+
+    seed += 0x9E3779B97F4A7C15ULL;
+    z = seed;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    u2 = (z >> 11) / 9007199254740992.0;          /* [0,1) */
+
+    r = sqrt(-2.0 * log(u1));
+    theta = 2.0 * 3.14159265358979323846 * u2;
+    pIndex->aProj[i] = (float)(r * cos(theta));
+    if( i + 1 < n ){
+      pIndex->aProj[i + 1] = (float)(r * sin(theta));
+    }
+  }
+  return SQLITE_OK;
+}
+
+/* sign bits of pVector's projections onto the hyperplanes, into pOut */
+static void diskAnnSimHash(const DiskAnnIndex *pIndex, const Vector *pVector, u8 *pOut){
+  const float *e;
+  int b, i;
+
+  assert( pIndex->nHashBits > 0 && pIndex->aProj != NULL );
+  /* hashes are only ever compared with each other, so they must all be taken
+  ** from the same representation; the node vector is the one every caller has */
+  assert( pVector->type == pIndex->nNodeVectorType );
+  assert( pIndex->nNodeVectorType == VECTOR_TYPE_FLOAT32 );
+  e = pVector->data;
+
+  memset(pOut, 0, pIndex->nHashBytes);
+  for(b = 0; b < pIndex->nHashBits; b++){
+    const float *a = pIndex->aProj + (size_t)b * pIndex->nVectorDims;
+    float dot = 0;
+    for(i = 0; i < pIndex->nVectorDims; i++){
+      dot += e[i] * a[i];
+    }
+    if( dot >= 0 ){
+      pOut[b >> 3] |= (u8)(1 << (b & 7));
+    }
+  }
+}
+
+static int diskAnnHashHamming(const DiskAnnIndex *pIndex, const u8 *pA, const u8 *pB){
+  int i, diff = 0;
+  for(i = 0; i < pIndex->nHashBytes; i++){
+    unsigned x = (unsigned)(pA[i] ^ pB[i]);
+#if defined(__GNUC__) || defined(__clang__)
+    diff += __builtin_popcount(x);
+#else
+    while( x ){ diff += x & 1; x >>= 1; }
+#endif
+  }
+  return diff;
+}
+
+/*
+** Estimate the distance between two vectors from the hamming distance of their
+** hashes.  A random hyperplane separates them with probability angle/pi, so the
+** disagreeing fraction of bits is an estimate of angle/pi.
+**
+** Unlike diskAnnEstimateDistance() this says something about direction, which
+** is what ranking a node's neighbours needs: there dist(c,q) is shared by all
+** of them and only this term can tell them apart.
+*/
+static float diskAnnEstimateFromHash(const DiskAnnIndex *pIndex, int hamming){
+  double angle = 3.14159265358979323846 * (double)hamming / (double)pIndex->nHashBits;
+  if( pIndex->nDistanceFunc == VECTOR_METRIC_TYPE_COS ){
+    return (float)(1.0 - cos(angle));
+  }
+  /* for L2 the angle alone is not the distance; fall back to the caller's
+  ** triangle estimate by reporting the chord of the unit circle, which is
+  ** monotone in the angle and so still orders neighbours correctly */
+  return (float)(2.0 * sin(angle / 2.0));
+}
+
 static float diskAnnEstimateDistance(const DiskAnnIndex *pIndex, float distCA, float distCB){
   float estimate;
 
@@ -563,7 +696,7 @@ void nodeBinPruneEdges(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int nPru
 }
 
 // replace edge at position iReplace or add new one if iReplace == nEdges
-void nodeBinReplaceEdge(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int iReplace, u64 nRowid, float distance) {
+void nodeBinReplaceEdge(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int iReplace, u64 nRowid, float distance, const u8 *pHash) {
   int nMaxEdges = nodeEdgesMaxCount(pIndex);
   int nEdges = nodeBinEdges(pIndex, pBlobSpot);
   int edgeMetaOffset;
@@ -573,6 +706,12 @@ void nodeBinReplaceEdge(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int iRe
 
   if( iReplace == nEdges ){
     nEdges++;
+  }
+
+  if( pIndex->nHashBytes > 0 ){
+    assert( pHash != NULL );
+    assert( nodeEdgePayloadOffset(pIndex, iReplace + 1) <= pBlobSpot->nBufferSize );
+    memcpy(pBlobSpot->pBuffer + nodeEdgePayloadOffset(pIndex, iReplace), pHash, pIndex->nHashBytes);
   }
 
   edgeMetaOffset = nodeEdgesMetadataOffset(pIndex) + iReplace * edgeMetadataSize(pIndex->nFormatVersion);
@@ -602,6 +741,11 @@ void nodeBinDeleteEdge(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int iDel
   ** by edge position */
   if( iDelete < nEdges - 1 ){
     memmove(pBlobSpot->pBuffer + edgeMetaOffset, pBlobSpot->pBuffer + lastMetaOffset, edgeMetadataSize(pIndex->nFormatVersion));
+    if( pIndex->nHashBytes > 0 ){
+      memmove(pBlobSpot->pBuffer + nodeEdgePayloadOffset(pIndex, iDelete),
+              pBlobSpot->pBuffer + nodeEdgePayloadOffset(pIndex, nEdges - 1),
+              pIndex->nHashBytes);
+    }
   }
 
   writeLE16(pBlobSpot->pBuffer + sizeof(u64), nEdges - 1);
@@ -641,8 +785,8 @@ int diskAnnCreateIndex(
   const char **pzErrMsg
 ){
   int rc;
-  int type, dims, metric, neighbours;
-  u64 maxNeighborsParam, blockSizeBytes;
+  int type, dims, metric, neighbours, edgePayload;
+  u64 maxNeighborsParam, blockSizeBytes, hashBits;
   char *zSql;
   const char *zRowidColumnName;
   char columnSqlDefs[VECTOR_INDEX_SQL_RENDER_LIMIT]; // definition of columns (e.g. index_key INTEGER BINARY, index_key1 TEXT, ...)
@@ -682,13 +826,28 @@ int diskAnnCreateIndex(
     neighbours = type;
   }
 
+  /* v4 keeps a SimHash per edge instead of a copy of the neighbour's vector,
+  ** so that is what an edge's payload costs here. */
+  hashBits = vectorIdxParamsGetU64(pParams, VECTOR_SIMHASH_BITS_PARAM_ID);
+  if( hashBits == 0 && !vectorIdxParamsHas(pParams, VECTOR_SIMHASH_BITS_PARAM_ID) ){
+    hashBits = VECTOR_SIMHASH_BITS_DEFAULT;
+  }
+  if( hashBits > VECTOR_SIMHASH_BITS_MAX ){
+    *pzErrMsg = "simhash_bits is too large";
+    return SQLITE_ERROR;
+  }
+  if( vectorIdxParamsPutU64(pParams, VECTOR_SIMHASH_BITS_PARAM_ID, hashBits) != 0 ){
+    return SQLITE_ERROR;
+  }
+  edgePayload = (int)((hashBits + 7) / 8);
+
   maxNeighborsParam = vectorIdxParamsGetU64(pParams, VECTOR_MAX_NEIGHBORS_PARAM_ID);
   if( maxNeighborsParam == 0 ){
     // 3 D**(1/2) gives good recall values (90%+)
     // we also want to keep disk overhead at moderate level - 50x of the disk size increase is the current upper bound
-    maxNeighborsParam = MIN(3 * ((int)(sqrt(dims)) + 1), (50 * nodeOverhead(VECTOR_FORMAT_DEFAULT, vectorDataSize(type, dims))) / nodeEdgeOverhead(VECTOR_FORMAT_DEFAULT, vectorDataSize(neighbours, dims)) + 1);
+    maxNeighborsParam = MIN(3 * ((int)(sqrt(dims)) + 1), (50 * nodeOverhead(VECTOR_FORMAT_DEFAULT, vectorDataSize(type, dims))) / nodeEdgeOverhead(VECTOR_FORMAT_DEFAULT, edgePayload) + 1);
   }
-  blockSizeBytes = nodeOverhead(VECTOR_FORMAT_DEFAULT, vectorDataSize(type, dims)) + maxNeighborsParam * (u64)nodeEdgeOverhead(VECTOR_FORMAT_DEFAULT, vectorDataSize(neighbours, dims));
+  blockSizeBytes = nodeOverhead(VECTOR_FORMAT_DEFAULT, vectorDataSize(type, dims)) + maxNeighborsParam * (u64)nodeEdgeOverhead(VECTOR_FORMAT_DEFAULT, edgePayload);
   if( blockSizeBytes > DISKANN_MAX_BLOCK_SZ ){
     return SQLITE_ERROR;
   }
@@ -1184,6 +1343,15 @@ static int diskAnnSearchCtxInit(const DiskAnnIndex *pIndex, DiskAnnSearchCtx *pC
   }
   loadVectorPair(&pCtx->query, pQuery);
 
+  pCtx->aQueryHash = NULL;
+  if( pIndex->nHashBytes > 0 ){
+    pCtx->aQueryHash = sqlite3_malloc(pIndex->nHashBytes);
+    if( pCtx->aQueryHash == NULL ){
+      return SQLITE_NOMEM_BKPT;
+    }
+    diskAnnSimHash(pIndex, pCtx->query.pNode, pCtx->aQueryHash);
+  }
+
   pCtx->aDistances = sqlite3_malloc(maxCandidates * sizeof(double));
   pCtx->aCandidates = sqlite3_malloc(maxCandidates * sizeof(DiskAnnNode*));
   pCtx->nCandidates = 0;
@@ -1233,6 +1401,7 @@ static void diskAnnSearchCtxDeinit(DiskAnnSearchCtx *pCtx){
     diskAnnNodeFree(pNode);
     pNode = pNext;
   }
+  sqlite3_free(pCtx->aQueryHash);
   sqlite3_free(pCtx->aCandidates);
   sqlite3_free(pCtx->aDistances);
   sqlite3_free(pCtx->aTopCandidates);
@@ -1370,6 +1539,7 @@ static int diskAnnReplaceEdgeIdx(
   u64 newRowid,
   VectorPair *pNewVector,
   VectorPair *pPlaceholder,
+  const u8 *pNewHash,
   float *pNodeToNew
 ) {
   int i, nEdges, nMaxEdges, iReplace = -1;
@@ -1399,8 +1569,14 @@ static int diskAnnReplaceEdgeIdx(
 
     /* dist(edge, new) is the one side of triangle (node, edge, new) we do not
     ** have: it would need the edge's own vector, which no longer lives here.
-    ** Estimate it from the two sides that meet at the node. */
-    edgeToNew = diskAnnEstimateDistance(pIndex, nodeToEdge, nodeToNew);
+    ** The hashes answer it directly when we keep them; otherwise all that is
+    ** left is the triangle formed by the two sides meeting at the node. */
+    if( pNewHash != NULL ){
+      edgeToNew = diskAnnEstimateFromHash(pIndex,
+                    diskAnnHashHamming(pIndex, nodeBinEdgeHash(pIndex, pNodeBlob, i), pNewHash));
+    }else{
+      edgeToNew = diskAnnEstimateDistance(pIndex, nodeToEdge, nodeToNew);
+    }
     if( nodeToNew > pIndex->pruningAlpha * edgeToNew ){
       return -1;
     }
@@ -1450,9 +1626,16 @@ static void diskAnnPruneEdges(const DiskAnnIndex *pIndex, BlobSpot *pNodeBlob, i
       continue;
     }
 
-    /* Both the hint and this edge are neighbours of the node, so the node is
-    ** again the common vertex and both legs are stored in the block. */
-    hintToEdge = diskAnnEstimateDistance(pIndex, nodeToHint, nodeToEdge);
+    /* Both the hint and this edge are neighbours of the node, so both hashes
+    ** are right here; failing that the node is again the common vertex and
+    ** both legs of the triangle are stored. */
+    if( pIndex->nHashBytes > 0 ){
+      hintToEdge = diskAnnEstimateFromHash(pIndex,
+                     diskAnnHashHamming(pIndex, nodeBinEdgeHash(pIndex, pNodeBlob, iInserted),
+                                                nodeBinEdgeHash(pIndex, pNodeBlob, i)));
+    }else{
+      hintToEdge = diskAnnEstimateDistance(pIndex, nodeToHint, nodeToEdge);
+    }
     if( nodeToEdge > pIndex->pruningAlpha * hintToEdge ){
       nodeBinDeleteEdge(pIndex, pNodeBlob, i);
       nEdges--;
@@ -1573,10 +1756,17 @@ static int diskAnnSearchInternal(DiskAnnIndex *pIndex, DiskAnnSearchCtx *pCtx, u
         continue;
       }
 
-      /* Routing: rank the neighbour without reading it.  The candidate we are
-      ** standing on is the common vertex - we just measured our distance to the
-      ** query, and its distance to this neighbour is in the block. */
-      edgeDistance = diskAnnEstimateDistance(pIndex, candidateToEdge, distance);
+      /* Routing: rank the neighbour without reading it.  The hash compares it
+      ** to the query directly, which is what separates a node's neighbours from
+      ** each other; the triangle estimate cannot, because every neighbour of
+      ** this candidate shares the same dist(candidate, query). */
+      if( pCtx->aQueryHash != NULL ){
+        edgeDistance = diskAnnEstimateFromHash(pIndex,
+                         diskAnnHashHamming(pIndex, nodeBinEdgeHash(pIndex, pCandidateBlob, i),
+                                                    pCtx->aQueryHash));
+      }else{
+        edgeDistance = diskAnnEstimateDistance(pIndex, candidateToEdge, distance);
+      }
       iInsert = diskAnnSearchCtxShouldAddCandidate(pIndex, pCtx, edgeDistance);
       if( iInsert < 0 ){
         continue;
@@ -1697,6 +1887,7 @@ int diskAnnInsert(
   DiskAnnNode *pVisited;
   DiskAnnSearchCtx ctx;
   VectorPair vInsert, vCandidate;
+  u8 *aNewHash = NULL, *aVisitedHash = NULL;
   vInsert.pNode = NULL; vInsert.pEdge = NULL;
   vCandidate.pNode = NULL; vCandidate.pEdge = NULL;
 
@@ -1710,6 +1901,17 @@ int diskAnnInsert(
   }
 
   DiskAnnTrace(("diskAnnInset started\n"));
+
+  if( pIndex->nHashBytes > 0 ){
+    aNewHash = sqlite3_malloc(pIndex->nHashBytes);
+    aVisitedHash = sqlite3_malloc(pIndex->nHashBytes);
+    if( aNewHash == NULL || aVisitedHash == NULL ){
+      sqlite3_free(aNewHash);
+      sqlite3_free(aVisitedHash);
+      return SQLITE_NOMEM_BKPT;
+    }
+    diskAnnSimHash(pIndex, pVectorInRow->pVector, aNewHash);
+  }
 
   rc = diskAnnSearchCtxInit(pIndex, &ctx, pVectorInRow->pVector, pIndex->insertL, 1, DISKANN_BLOB_WRITABLE);
   if( rc != SQLITE_OK ){
@@ -1772,12 +1974,18 @@ int diskAnnInsert(
 
     nodeBinVector(pIndex, pVisited->pBlobSpot, &nodeVector);
     loadVectorPair(&vCandidate, &nodeVector);
+    /* A node's own hash lives in the blocks that point at it, not in its own,
+    ** so recompute it here - the vector is already in hand from the block the
+    ** search read, and this costs no I/O. */
+    if( aVisitedHash != NULL ){
+      diskAnnSimHash(pIndex, &nodeVector, aVisitedHash);
+    }
 
-    iReplace = diskAnnReplaceEdgeIdx(pIndex, pBlobSpot, pVisited->nRowid, &vCandidate, &vInsert, &nodeToNew);
+    iReplace = diskAnnReplaceEdgeIdx(pIndex, pBlobSpot, pVisited->nRowid, &vCandidate, &vInsert, aVisitedHash, &nodeToNew);
     if( iReplace == -1 ){
       continue;
     }
-    nodeBinReplaceEdge(pIndex, pBlobSpot, iReplace, pVisited->nRowid, nodeToNew);
+    nodeBinReplaceEdge(pIndex, pBlobSpot, iReplace, pVisited->nRowid, nodeToNew, aVisitedHash);
     diskAnnPruneEdges(pIndex, pBlobSpot, iReplace, &vInsert);
   }
 
@@ -1787,11 +1995,11 @@ int diskAnnInsert(
     int iReplace;
     float nodeToNew;
 
-    iReplace = diskAnnReplaceEdgeIdx(pIndex, pVisited->pBlobSpot, nNewRowid, &vInsert, &vCandidate, &nodeToNew);
+    iReplace = diskAnnReplaceEdgeIdx(pIndex, pVisited->pBlobSpot, nNewRowid, &vInsert, &vCandidate, aNewHash, &nodeToNew);
     if( iReplace == -1 ){
       continue;
     }
-    nodeBinReplaceEdge(pIndex, pVisited->pBlobSpot, iReplace, nNewRowid, nodeToNew);
+    nodeBinReplaceEdge(pIndex, pVisited->pBlobSpot, iReplace, nNewRowid, nodeToNew, aNewHash);
     diskAnnPruneEdges(pIndex, pVisited->pBlobSpot, iReplace, &vCandidate);
 
     rc = blobSpotFlush(pIndex, pVisited->pBlobSpot);
@@ -1817,6 +2025,8 @@ out:
   if( pBlobSpot != NULL ){
     blobSpotFree(pBlobSpot);
   }
+  sqlite3_free(aNewHash);
+  sqlite3_free(aVisitedHash);
   diskAnnSearchCtxDeinit(&ctx);
   return rc;
 }
@@ -1917,6 +2127,11 @@ int diskAnnOpenIndex(
     return SQLITE_NOMEM;
   }
   pIndex->db = db;
+  /* allocated raw, so anything diskAnnCloseIndex() frees has to be safe before
+  ** the early returns below reach it */
+  pIndex->aProj = NULL;
+  pIndex->nHashBits = 0;
+  pIndex->nHashBytes = 0;
   pIndex->zDbSName = sqlite3DbStrDup(db, zDbSName);
   pIndex->zName = sqlite3DbStrDup(db, zIdxName);
   pIndex->zShadow = sqlite3MPrintf(db, "%s_shadow", zIdxName);
@@ -1961,6 +2176,16 @@ int diskAnnOpenIndex(
   ** there is no defaulting to do - the limit angle is orthogonal. */
   pIndex->crCosTheta = vectorIdxParamsGetF64(pParams, VECTOR_CROUTING_COS_PARAM_ID);
 
+  /* 0 here is genuinely ambiguous - it is both "unset" and "no hash" - so the
+  ** create path always writes this parameter and a missing one means an index
+  ** from before hashes existed, which had none. */
+  pIndex->nHashBits = (int)vectorIdxParamsGetU64(pParams, VECTOR_SIMHASH_BITS_PARAM_ID);
+  if( pIndex->nHashBits < 0 || pIndex->nHashBits > VECTOR_SIMHASH_BITS_MAX ){
+    diskAnnCloseIndex(pIndex);
+    return SQLITE_ERROR;
+  }
+  pIndex->nHashBytes = (pIndex->nHashBits + 7) / 8;
+
   /* Blocks written before v4 carry an array of neighbour vectors between the
   ** node vector and the edge metadata.  This build computes offsets without it,
   ** so reading such an index would silently return garbage edges. */
@@ -1979,6 +2204,11 @@ int diskAnnOpenIndex(
     pIndex->nEdgeVectorSize = vectorDataSize(compressNeighbours, pIndex->nVectorDims);
   }
 
+  if( diskAnnProjInit(pIndex) != SQLITE_OK ){
+    diskAnnCloseIndex(pIndex);
+    return SQLITE_NOMEM_BKPT;
+  }
+
   *ppIndex = pIndex;
   DiskAnnTrace(("opened index %s: max edges %d\n", zIdxName, nodeEdgesMaxCount(pIndex)));
   return SQLITE_OK;
@@ -1994,6 +2224,7 @@ void diskAnnCloseIndex(DiskAnnIndex *pIndex){
   if( pIndex->zShadow ){
     sqlite3DbFree(pIndex->db, pIndex->zShadow);
   }
+  sqlite3_free(pIndex->aProj);
   sqlite3DbFree(pIndex->db, pIndex);
 }
 #endif /* !defined(SQLITE_OMIT_VECTOR) */

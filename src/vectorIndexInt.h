@@ -32,6 +32,10 @@ struct DiskAnnIndex {
   int searchL;         /* Max size of candidate set (L) visited during SEARCH operation (can be overriden from query in future) */
   float crCosTheta;    /* cos of the representative angle used to estimate an unknown
                        ** side of a distance triangle; see diskAnnEstimateDistance() */
+  int nHashBits;       /* SimHash bits kept per edge; 0 disables the hash */
+  int nHashBytes;      /* (nHashBits + 7) / 8 */
+  float *aProj;        /* nHashBits * nVectorDims random hyperplanes, or NULL.
+                       ** O(bits * dims) and independent of the row count */
 
   int nReads;
   int nWrites;
@@ -67,8 +71,9 @@ void blobSpotFree(BlobSpot *pBlobSpot);
 /*
  * Accessor for node binary format
  * - v4 (current) format is the following:
- *   [u64 nRowid] [u16 nEdges] [6 byte padding] [node vector] ([u32 unused] [f32 distance] [u64 edgeId]) * nEdges
+ *   [u64 nRowid] [u16 nEdges] [6 byte padding] [node vector] [edge simhash] * nMaxEdges ([u32 unused] [f32 distance] [u64 edgeId]) * nEdges
  *   Note, that 6 byte padding after nEdges required to align [node vector] by word boundary and avoid unaligned reads
+ *   The simhash array is absent when simhash_bits = 0
  *
  *   Up to v3 an array of nMaxEdges compressed neighbour vectors sat between the node
  *   vector and the edge metadata, so that a node could rank its neighbours without
@@ -83,9 +88,10 @@ void nodeBinInit(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, u64 nRowid, Ve
 void nodeBinVector(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot, Vector *pVector);
 u16 nodeBinEdges(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot);
 void nodeBinEdge(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot, int iEdge, u64 *pRowid, float *distance);
+const u8 *nodeBinEdgeHash(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot, int iEdge);
 int nodeBinEdgeFindIdx(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot, u64 nRowid);
 void nodeBinPruneEdges(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int nPruned);
-void nodeBinReplaceEdge(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int iReplace, u64 nRowid, float distance);
+void nodeBinReplaceEdge(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int iReplace, u64 nRowid, float distance, const u8 *pHash);
 void nodeBinDeleteEdge(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, int iDelete);
 void nodeBinDebug(const DiskAnnIndex *pIndex, const BlobSpot *pBlobSpot);
 
@@ -170,8 +176,29 @@ typedef u8 MetricType;
 #define VECTOR_CROUTING_COS_PARAM_ID        12
 #define VECTOR_CROUTING_COS_DEFAULT         0.0
 
+/*
+ * SimHash bits stored per edge (v4+).
+ *
+ * The distance estimate alone cannot separate a node's neighbours: dist(c,q) is
+ * shared by all of them, so the estimate becomes a function of dist(c,n) and
+ * ranking loses the query direction entirely.  These bits put the direction
+ * back.  Each bit is the sign of the neighbour's projection onto a fixed random
+ * hyperplane, so the fraction of bits a neighbour shares with the query
+ * estimates the angle between them: P[bits agree] = 1 - angle/pi.
+ *
+ * compress_neighbors=float1bit is the same idea with axis-aligned hyperplanes
+ * and one bit per dimension.  Choosing the bit count separately is what makes
+ * this independent of dimension: 8 bytes an edge whether the vectors have 128
+ * dimensions or 1024.
+ *
+ * 0 disables the hash and leaves routing on the distance estimate alone.
+*/
+#define VECTOR_SIMHASH_BITS_PARAM_ID        13
+#define VECTOR_SIMHASH_BITS_DEFAULT         64
+#define VECTOR_SIMHASH_BITS_MAX             512
+
 /* total amount of vector index parameters */
-#define VECTOR_PARAM_IDS_COUNT              12
+#define VECTOR_PARAM_IDS_COUNT              13
 
 /*
  * Vector index parameters are stored in simple binary format (1 byte tag + 8 byte u64 integer / f64 float)
@@ -231,6 +258,7 @@ struct VectorOutRows {
 #define VECTOR_INDEX_SQL_RENDER_LIMIT 128
 
 void vectorIdxParamsInit(VectorIdxParams *, u8 *, int);
+int vectorIdxParamsHas(const VectorIdxParams *, char);
 u64 vectorIdxParamsGetU64(const VectorIdxParams *, char);
 double vectorIdxParamsGetF64(const VectorIdxParams *, char);
 int vectorIdxParamsPutU64(VectorIdxParams *, char, u64);
