@@ -210,8 +210,16 @@ int main(int argc, char* argv[]) {
   int total_inserts = 0;
   int total_deletes = 0;
   int index = 0;
+  int nProgress = -1;                /* lines between progress lines */
   while (fgets(line, sizeof(line), queries_f)) {
-    if( index % 100 == 0 ){
+    /* A 100k workload printed every hundred lines buries the counters the
+    ** run is for.  Override with LIBSQL_BENCH_PROGRESS; 0 turns it off. */
+    if( nProgress<0 ){
+      const char *z = getenv("LIBSQL_BENCH_PROGRESS");
+      nProgress = (z && z[0]) ? atoi(z) : 10000;
+      if( nProgress<0 ) nProgress = 0;
+    }
+    if( nProgress>0 && index % nProgress == 0 ){
       eprintf("progress: %d lines\n", index);
     }
     index++;
