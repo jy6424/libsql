@@ -393,7 +393,25 @@ static pid_t randomnessPid = 0;
 #define F2FS_IOC_START_VOLATILE_WRITE   _IO(F2FS_IOCTL_MAGIC, 3)
 #define F2FS_IOC_ABORT_VOLATILE_WRITE   _IO(F2FS_IOCTL_MAGIC, 5)
 #define F2FS_IOC_GET_FEATURES           _IOR(F2FS_IOCTL_MAGIC, 12, u32)
+#define F2FS_IOC_SET_PIN_FILE           _IOW(F2FS_IOCTL_MAGIC, 13, u32)
+#define F2FS_IOC_GET_PIN_FILE           _IOR(F2FS_IOCTL_MAGIC, 14, u32)
 #define F2FS_FEATURE_ATOMIC_WRITE 0x0004
+
+/*
+** Write lifetime hints.  Old build headers may not have them, and the
+** numbers are part of the kernel ABI, so they are safe to spell out.
+*/
+#ifndef F_SET_RW_HINT
+# define F_SET_RW_HINT 1030
+#endif
+#ifndef RWH_WRITE_LIFE_SHORT
+# define RWH_WRITE_LIFE_NOT_SET 0
+# define RWH_WRITE_LIFE_NONE    1
+# define RWH_WRITE_LIFE_SHORT   2
+# define RWH_WRITE_LIFE_MEDIUM  3
+# define RWH_WRITE_LIFE_LONG    4
+# define RWH_WRITE_LIFE_EXTREME 5
+#endif
 #endif /* __linux__ */
 
 
@@ -6226,6 +6244,115 @@ static int findCreateFileMode(
 ** interface, add the DELETEONCLOSE flag to those specified above for
 ** OpenExclusive().
 */
+/*
+** Where a file's blocks land on F2FS (LIBSQL_F2FS_PIN=1, LIBSQL_F2FS_HINT=1).
+**
+** F2FS is log-structured: an overwrite does not reuse the block, it
+** allocates a new one and invalidates the old.  Both files this library
+** writes are overwritten far more often than they are grown - at the
+** default checkpoint window a 2,000 vector build rewrites a 608 KB log 149
+** times and a 40 MB database 11.4 times - so nearly every write allocates.
+** Each allocation changes a block address, which dirties the node block
+** holding it, and leaves a dead block behind for cleaning to work around
+** later.  Neither cost appears in the bytes the log reports writing.
+**
+** Two per-file knobs change it, which is why they are set here:
+**
+**   pin   F2FS_IOC_SET_PIN_FILE makes overwrites happen in place and takes
+**         the file out of cleaning.  Block addresses stop moving, so the
+**         node blocks stop being dirtied by them.  The kernel only accepts
+**         it on a file that has no blocks yet, so it is a create-time
+**         decision; a file that already has content cannot be pinned.
+**
+**   hint  The log dies all at once, every cycle; the database does not.
+**         F_SET_RW_HINT says so, and F2FS keeps separate open segments per
+**         temperature, so a cycle's death invalidates whole segments and
+**         leaves cleaning nothing live to copy out.
+**
+** They are separate gates because the point is to attribute a saving to one
+** of them rather than to "the F2FS work".
+**
+** Every outcome is reported, including the failures.  Believing a run was
+** pinned when the ioctl refused is the easy mistake here, and a silent
+** no-op would make it.
+*/
+#ifdef __linux__
+static void unixF2fsPlace(int fd, int eType){
+  static int iPin = -1, iHint = -1;
+  int isLog = (eType==SQLITE_OPEN_WAL);
+  int isDb  = (eType==SQLITE_OPEN_MAIN_DB);
+  const char *zWhich = isLog ? "log" : "db";
+
+  if( !isLog && !isDb ) return;
+  if( iPin<0 ){
+    const char *z = getenv("LIBSQL_F2FS_PIN");
+    iPin = (z!=0 && z[0]!=0 && z[0]!='0');
+    z = getenv("LIBSQL_F2FS_HINT");
+    iHint = (z!=0 && z[0]!=0 && z[0]!='0');
+  }
+
+  if( iHint ){
+    /* The argument is read as a 64 bit value whatever the hint fits in. */
+    u64 h = isLog ? RWH_WRITE_LIFE_SHORT : RWH_WRITE_LIFE_EXTREME;
+    if( fcntl(fd, F_SET_RW_HINT, &h)!=0 ){
+      fprintf(stderr, "f2fs: %s hint failed: %s\n", zWhich, strerror(errno));
+    }else{
+      fprintf(stderr, "f2fs: %s hint=%s\n", zWhich,
+              isLog ? "SHORT" : "EXTREME");
+    }
+    fflush(stderr);
+  }
+
+  if( iPin ){
+    u32 nPin = 1, nGot = 0;
+    struct stat sStat;
+    /* Pinning a file that already holds blocks is refused, and the refusal
+    ** is the interesting part: it means this run is not measuring what it
+    ** was asked to.  Check the size first so the message can say why. */
+    if( fstat(fd, &sStat)==0 && sStat.st_size>0 ){
+      fprintf(stderr, "f2fs: %s NOT pinned - already %lld bytes "
+                      "(pinning needs an empty file)\n",
+              zWhich, (long long)sStat.st_size);
+      fflush(stderr);
+      return;
+    }
+    if( ioctl(fd, F2FS_IOC_SET_PIN_FILE, &nPin)!=0 ){
+      fprintf(stderr, "f2fs: %s pin failed: %s\n", zWhich, strerror(errno));
+      fflush(stderr);
+      return;
+    }
+    /* Ask rather than assume: the ioctl can succeed and the flag still not
+    ** be set on a filesystem that is not F2FS or is short of space. */
+    if( ioctl(fd, F2FS_IOC_GET_PIN_FILE, &nGot)!=0 || nGot==0 ){
+      fprintf(stderr, "f2fs: %s pin did not take\n", zWhich);
+      fflush(stderr);
+      return;
+    }
+    fprintf(stderr, "f2fs: %s pinned\n", zWhich);
+    /* The log is overwritten from offset 0 on every cycle, so its blocks
+    ** want to exist before the first one - otherwise that cycle allocates
+    ** and only the cycles after it are in place.  The database is left to
+    ** grow: its blocks are written once each as it does. */
+    if( isLog ){
+      const char *z = getenv("LIBSQL_F2FS_LOG_MB");
+      int nMB = (z && z[0]) ? atoi(z) : 0;
+      if( nMB>0 ){
+        off_t nByte = (off_t)nMB*1024*1024;
+        if( posix_fallocate(fd, 0, nByte)!=0 ){
+          fprintf(stderr, "f2fs: log prealloc %d MB failed: %s\n",
+                  nMB, strerror(errno));
+        }else{
+          fprintf(stderr, "f2fs: log preallocated %d MB\n", nMB);
+        }
+      }
+    }
+    fflush(stderr);
+  }
+}
+#else
+# define unixF2fsPlace(a,b)
+#endif /* __linux__ */
+
 static int unixOpen(
   sqlite3_vfs *pVfs,           /* The VFS for which this is the xOpen method */
   const char *zPath,           /* Pathname of file to be opened */
@@ -6411,6 +6538,7 @@ static int unixOpen(
     }
   }
   assert( fd>=0 );
+  unixF2fsPlace(fd, eType);
   if( pOutFlags ){
     *pOutFlags = flags;
   }
