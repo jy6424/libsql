@@ -352,7 +352,80 @@ static void diskAnnNarrowReport(void){
 ** reporting only costs bytes; losing a range would lose the change, so the
 ** fallback has to go this way.
 */
-static void blobSpotDirty(BlobSpot *pBlobSpot, int iOff, int nByte){
+/*
+** What the declared ranges are made of (LIBSQL_DISKANN_DIRTYSTAT=1).
+**
+** The narrowing report says how many bytes reach the pager; it does not say
+** what they are.  The question that matters for the log is how much of them
+** is an edge's copy of some other node's vector - content the log already
+** carries once, in that node's own block - because that part has a compact
+** description and the rest does not.
+*/
+static struct DiskAnnDirtyStat {
+  const char *azWhich[8];
+  u64 aCount[8];
+  u64 aByte[8];
+  int nWhich;
+  int isInit;
+} diskAnnDirtyStat;
+
+static int diskAnnDirtyOn(void){
+  static int st = 0;
+  if( st==0 ){
+    const char *z = getenv("LIBSQL_DISKANN_DIRTYSTAT");
+    st = (z!=0 && z[0]!=0 && z[0]!='0') ? 1 : 2;
+  }
+  return st==1;
+}
+
+static void diskAnnDirtyReport(void){
+  struct DiskAnnDirtyStat *p = &diskAnnDirtyStat;
+  u64 nTotal = 0;
+  int i;
+  for(i=0; i<p->nWhich; i++) nTotal += p->aByte[i];
+  if( nTotal==0 ) return;
+  fprintf(stderr, "diskann-dirty: declared %.1fMB\n", nTotal/1048576.0);
+  for(i=0; i<p->nWhich; i++){
+    fprintf(stderr, "               %-14s %9llu calls  %7.1fMB  %5.1f%%  %6.0f B/call\n",
+            p->azWhich[i], (unsigned long long)p->aCount[i],
+            p->aByte[i]/1048576.0, 100.0*(double)p->aByte[i]/(double)nTotal,
+            p->aCount[i] ? (double)p->aByte[i]/(double)p->aCount[i] : 0.0);
+  }
+  fflush(stderr);
+}
+
+static void diskAnnDirtyNote(const char *zWhich, int nByte){
+  struct DiskAnnDirtyStat *p = &diskAnnDirtyStat;
+  int i;
+  if( !diskAnnDirtyOn() ) return;
+  if( !p->isInit ){
+    p->isInit = 1;
+    atexit(diskAnnDirtyReport);
+  }
+  for(i=0; i<p->nWhich; i++){
+    if( p->azWhich[i]==zWhich ){
+      p->aCount[i]++;
+      p->aByte[i] += (u64)nByte;
+      return;
+    }
+  }
+  if( p->nWhich==8 ) return;
+  p->azWhich[i] = zWhich;
+  p->aCount[i] = 1;
+  p->aByte[i] = (u64)nByte;
+  p->nWhich++;
+}
+
+/* blobSpotDirty() with the call site named, so the bytes can be attributed.
+** The line number keys it: __func__ is not a literal and so cannot be
+** pasted, and the offset expression alone repeats across the writers. */
+#define DISKANN_STR2(x) #x
+#define DISKANN_STR(x)  DISKANN_STR2(x)
+#define blobSpotDirty(A,B,C) \
+  (diskAnnDirtyNote(DISKANN_STR(__LINE__) ":" #B, (C)), \
+   blobSpotDirtyImpl(A,B,C))
+
+static void blobSpotDirtyImpl(BlobSpot *pBlobSpot, int iOff, int nByte){
   unsigned int *a = pBlobSpot->aRange;
   unsigned int iBeg = (unsigned int)iOff;
   unsigned int iEnd = (unsigned int)(iOff + nByte);
