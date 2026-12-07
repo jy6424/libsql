@@ -163,7 +163,29 @@ int main(int argc, char* argv[]) {
     sqlite3_file_control(db, "main", SQLITE_FCNTL_RESERVE_BYTES, &nReserve);
     printf("page LSN on, reserved bytes = %d\n", nReserve);
   }
-  
+
+  /* The checkpoint window is the single largest term in device writes - a
+  ** sweep of it moved them 549MB to 147MB on one 2,000 vector build - so it
+  ** has to be an arm, not a property of the workload file.  Setting it by
+  ** PRAGMA inside the .sql would mean a separate copy of a multi-hundred-MB
+  ** file per window, and pushing those to a phone is the slow part of the
+  ** experiment. */
+  {
+    const char *zCkpt = getenv("LIBSQL_BENCH_AUTOCKPT");
+    if( zCkpt != NULL && zCkpt[0] != 0 ){
+      char *zSql = sqlite3_mprintf("PRAGMA wal_autocheckpoint=%d;",
+                                   atoi(zCkpt));
+      ensure(zSql != NULL, "out of memory setting autocheckpoint\n");
+      rc = sqlite3_exec(db, zSql, NULL, NULL, NULL);
+      ensure(rc == 0, "failed to set autocheckpoint: rc=%d\n", rc);
+      sqlite3_free(zSql);
+      /* On stderr with the rest of the instrumentation, so one capture holds
+      ** every claim about what this run was. */
+      fprintf(stderr, "bench: wal_autocheckpoint=%d\n", atoi(zCkpt));
+    }
+  }
+
+
   char line[65536 * 32];
   char template[65536 * 32];
   char* parameters[16];
