@@ -39,6 +39,13 @@ struct DiskAnnIndex {
                        ** or NULL.  O(terms * dims) and independent of the row
                        ** count, so it is not a per-row table */
   Vector *aPivot;      /* nPivots views onto aProj, for the distance function */
+  int nRabitq;         /* 1 when each edge carries a RaBitQ code; 0 disables it */
+  int nRotDims;        /* dimension the rotation works in: nVectorDims rounded up
+                       ** to a power of two, 0 when RaBitQ is off */
+  int nNormBytes;      /* bytes of the code spent on the normalizer: 4, 1 or 0 */
+  int nRabitqBytes;    /* nRotDims/8 code bytes + nNormBytes */
+  u8 *aFlip;           /* DISKANN_ROT_ROUNDS * nRotDims sign bits driving the fast
+                       ** random rotation; a few hundred bytes, not a matrix */
 
   int nReads;
   int nWrites;
@@ -74,9 +81,10 @@ void blobSpotFree(BlobSpot *pBlobSpot);
 /*
  * Accessor for node binary format
  * - v4 (current) format is the following:
- *   [u64 nRowid] [u16 nEdges] [6 byte padding] [node vector] [edge simhash] * nMaxEdges ([u32 unused] [f32 distance] [u64 edgeId]) * nEdges
+ *   [u64 nRowid] [u16 nEdges] [6 byte padding] [node vector] [edge payload] * nMaxEdges ([u32 unused] [f32 distance] [u64 edgeId]) * nEdges
  *   Note, that 6 byte padding after nEdges required to align [node vector] by word boundary and avoid unaligned reads
- *   The simhash array is absent when simhash_bits = 0
+ *   An edge payload is [simhash bytes] [f32 pivot distance] * pivots [rabitq code bytes] [f32 rabitq normalizer],
+ *   each part present only when its parameter asks for it, so the payload is empty when none of them do
  *
  *   Up to v3 an array of nMaxEdges compressed neighbour vectors sat between the node
  *   vector and the edge metadata, so that a node could rank its neighbours without
@@ -218,15 +226,65 @@ typedef u8 MetricType;
 #define VECTOR_PIVOTS_DEFAULT               4
 #define VECTOR_PIVOTS_MAX                   32
 
+/*
+ * Keep a RaBitQ code per edge (v4+).  1 enables it, 0 leaves it out.
+ *
+ * RaBitQ (Gao & Long, SIGMOD'24) is one bit per dimension like
+ * compress_neighbors=float1bit, and differs in two ways that are the whole
+ * point of trying it here.
+ *
+ * First the space is randomly rotated before the signs are taken, so the bits
+ * carry equal information whatever basis the data happens to favour; float1bit
+ * takes the sign of a raw coordinate and is at the mercy of that basis.
+ *
+ * Second the estimate is unbiased.  The code is read as a point on the sphere -
+ * every coordinate +-1/sqrt(D) - and the one scalar stored beside it, the cosine
+ * between the vector and its own code, rescales the measured inner product back
+ * onto the vector itself.  The error that leaves is O(1/sqrt(D)) and is what the
+ * paper bounds.
+ *
+ * Like float1bit and unlike simhash_bits, the estimate is asymmetric: the query
+ * stays in full precision and only the stored side is quantized.  That is worth
+ * saying because the two measured at 16 bytes an edge and the symmetric one lost
+ * by a wide margin (0.610 against 0.894), so the comparison RaBitQ has to win is
+ * against float1bit, not against the hash.
+ *
+ * The code is one bit per dimension, so a block still grows with dimension - the
+ * cost it does not pay is a per-row table or a second read.
+*/
+#define VECTOR_RABITQ_PARAM_ID              15
+#define VECTOR_RABITQ_DEFAULT               0
+
+/*
+ * Bytes an edge spends on the RaBitQ normalizer: 4, 1 or 0 (v4+).
+ *
+ * The normalizer is the one thing RaBitQ keeps besides the bits, and it is also
+ * the only reason a code costs more than one bit per dimension - which is what
+ * float1bit costs.  Shrinking it is therefore how the two are compared at equal
+ * size, and each setting answers a different question.
+ *
+ * 4 stores it as an f32 and is the faithful reading of the paper.  1 quantizes
+ * it into a byte over [0,1]; its spread across vectors is a few percent, so a
+ * step of 1/255 should be far below what ranking can notice.  0 drops it and
+ * substitutes sqrt(2/pi), the value it concentrates on for a direction with no
+ * structure - which makes a code exactly one bit per dimension and asks whether
+ * the per-vector value was buying anything at all.
+*/
+#define VECTOR_RABITQ_NORM_PARAM_ID         16
+#define VECTOR_RABITQ_NORM_DEFAULT          4
+
 /* total amount of vector index parameters */
-#define VECTOR_PARAM_IDS_COUNT              14
+#define VECTOR_PARAM_IDS_COUNT              16
 
 /*
  * Vector index parameters are stored in simple binary format (1 byte tag + 8 byte u64 integer / f64 float)
  * This will allow us to add parameters in future version more easily as we have full control over the format (compared to the "rigid" SQL schema)
  * For now, VectorIdxParams allocated on stack and have 128 bytes hard limit (so far we have 9 parameters and 72 are enough for us)
 */
-#define VECTOR_INDEX_PARAMS_BUF_SIZE 128
+/* 9 bytes a parameter, so this has to stay ahead of VECTOR_PARAM_IDS_COUNT;
+** it is the size of the buffer we serialize from, never a stored length, so
+** raising it only widens what can be written */
+#define VECTOR_INDEX_PARAMS_BUF_SIZE 256
 struct VectorIdxParams {
   u8 pBinBuf[VECTOR_INDEX_PARAMS_BUF_SIZE];
   int nBinSize;

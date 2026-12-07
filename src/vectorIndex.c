@@ -434,6 +434,8 @@ static struct VectorParamName VECTOR_PARAM_NAMES[] = {
   { "crouting_cos",       VECTOR_CROUTING_COS_PARAM_ID,  2, 0, 0 },
   { "simhash_bits",       VECTOR_SIMHASH_BITS_PARAM_ID,  1, 0, 0 },
   { "pivots",             VECTOR_PIVOTS_PARAM_ID,        1, 0, 0 },
+  { "rabitq",             VECTOR_RABITQ_PARAM_ID,        1, 0, 0 },
+  { "rabitq_norm",        VECTOR_RABITQ_NORM_PARAM_ID,   1, 0, 0 },
 };
 
 static int parseVectorIdxParam(const char *zParam, VectorIdxParams *pParams, const char **pErrMsg) {
@@ -453,10 +455,22 @@ static int parseVectorIdxParam(const char *zParam, VectorIdxParams *pParams, con
       continue;
     }
     if( VECTOR_PARAM_NAMES[i].type == 1 ){
-      int value = sqlite3Atoi(zValue);
-      if( value == 0 ){
+      int value, j;
+      /* 0 is a meaningful setting for the parameters that switch a per-edge
+      ** payload off, so "did it parse" cannot be read off the value itself.
+      ** sqlite3GetInt32 stops at the first non-digit and reports success, so
+      ** the rest of the text has to be checked separately: silently reading
+      ** half of a malformed parameter is how a measurement gets run against a
+      ** configuration nobody asked for. */
+      if( !sqlite3GetInt32(zValue, &value) ){
         *pErrMsg = "invalid representation of integer vector index parameter";
         return -1;
+      }
+      for(j = (zValue[0] == '-' || zValue[0] == '+') ? 1 : 0; j < nValueLen; j++){
+        if( !sqlite3Isdigit(zValue[j]) ){
+          *pErrMsg = "invalid representation of integer vector index parameter";
+          return -1;
+        }
       }
       if( value < 0 ){
         *pErrMsg = "integer vector index parameter must be positive";

@@ -200,6 +200,23 @@ static void diskAnnStatInit(const DiskAnnIndex *pIndex){
 typedef struct VectorPair VectorPair;
 typedef struct DiskAnnSearchCtx DiskAnnSearchCtx;
 typedef struct DiskAnnNode DiskAnnNode;
+typedef struct DiskAnnProbe DiskAnnProbe;
+
+/*
+ * A vector held in full precision, prepared to be compared against the payloads
+ * the edges carry about their neighbours.
+ *
+ * aPayload is what an edge pointing at this vector would store, which is what
+ * the symmetric estimators need - both sides quantized the same way.  aRot is
+ * the vector itself, rotated into the frame the RaBitQ codes are taken in and
+ * left in full precision, which is what the asymmetric estimator needs.  Keeping
+ * both means each estimator gets the form it wants without recomputing anything
+ * per edge: a probe is built once per node or per query.
+*/
+struct DiskAnnProbe {
+  u8 *aPayload;                 /* diskAnnEdgePayload() bytes, or NULL */
+  float *aRot;                  /* nRotDims floats, or NULL */
+};
 
 // VectorPair represents single vector where pNode is an exact representation and pEdge - compressed representation 
 // (pEdge pointer always equals to pNode if pNodeType == pEdgeType)
@@ -226,7 +243,7 @@ struct DiskAnnNode {
 */
 struct DiskAnnSearchCtx {
   VectorPair query;             /* initial query vector; user query for SELECT and row vector for INSERT */
-  u8 *aQueryPayload;            /* what the edges would store about the query, or NULL */
+  DiskAnnProbe queryProbe;      /* the query as the per-edge estimators want it */
   DiskAnnNode **aCandidates;    /* array of unvisited candidates ordered by distance (possibly approximate) to the query (ascending) */
   float *aDistances;            /* array of distances (possible approximate) to the query vector */
   unsigned int nCandidates;     /* current size of aCandidates/aDistances arrays */
@@ -444,13 +461,14 @@ int nodeEdgeOverhead(int nFormatVersion, int nEdgePayload){
 
 /*
 ** The per-edge payload this index keeps about a neighbour.  Up to v3 it is a
-** copy of the neighbour's vector; from v4 it is some combination of a SimHash
-** and distances to fixed pivots, laid out hash first.  Both are sized
-** independently of the vector dimension.
+** copy of the neighbour's vector; from v4 it is some combination of a SimHash,
+** distances to fixed pivots and a RaBitQ code, in that order.  Only the RaBitQ
+** code grows with the vector dimension.
 */
 static int diskAnnEdgePayload(const DiskAnnIndex *pIndex){
   if( VECTOR_FORMAT_NO_EDGE_VECTOR(pIndex->nFormatVersion) ){
-    return pIndex->nHashBytes + pIndex->nPivots * (int)sizeof(float);
+    return pIndex->nHashBytes + pIndex->nPivots * (int)sizeof(float)
+         + pIndex->nRabitqBytes;
   }
   return pIndex->nEdgeVectorSize;
 }
@@ -461,6 +479,14 @@ static const float *diskAnnPayloadPivots(const DiskAnnIndex *pIndex, const u8 *p
     return NULL;
   }
   return (const float*)(pPayload + pIndex->nHashBytes);
+}
+
+/* the RaBitQ part of a payload, or NULL when there is none */
+static const u8 *diskAnnPayloadRabitq(const DiskAnnIndex *pIndex, const u8 *pPayload){
+  if( pIndex->nRabitqBytes == 0 || pPayload == NULL ){
+    return NULL;
+  }
+  return pPayload + pIndex->nHashBytes + pIndex->nPivots * (int)sizeof(float);
 }
 
 int nodeOverhead(int nFormatVersion, int nNodeVectorSize){
@@ -668,16 +694,309 @@ static void diskAnnSimHash(const DiskAnnIndex *pIndex, const Vector *pVector, u8
 }
 
 /*
-** Everything this index keeps about a vector on the edges that point at it.
-** Callers always have the vector in hand already, so this costs no I/O.
+** The rotation RaBitQ takes its signs in.
+**
+** A dense random orthogonal matrix would be the literal reading of the paper,
+** but it costs D^2 floats to hold and a Gram-Schmidt to build, and an index is
+** opened per statement here - a second of setup per query is not available.  So
+** the rotation is the standard fast stand-in: a few rounds of random sign flips
+** alternating with a Walsh-Hadamard transform.  Each round is orthogonal once
+** normalized, so the product is, and three rounds mix well enough that no
+** coordinate of the input survives into a single coordinate of the output.
+**
+** Cost is nRotDims*log(nRotDims) per vector and DISKANN_ROT_ROUNDS*nRotDims bits
+** of state - 384 bytes at 1024 dimensions - against 4 MB for the matrix.
+**
+** The transform needs a power-of-two length, so short vectors are zero-padded.
+** Padding is harmless: a zero-padded unit vector is still a unit vector and
+** inner products between two of them are unchanged, and the extra coordinates
+** become extra code bits, which only helps the estimate.
 */
-static void diskAnnPayloadFill(const DiskAnnIndex *pIndex, const Vector *pVector, u8 *pOut){
+#define DISKANN_ROT_ROUNDS 3
+
+static int diskAnnRotDimsFor(int nDims){
+  int m = 8;  /* the code is addressed in whole bytes, so never fewer than 8 */
+  while( m < nDims ){
+    m <<= 1;
+  }
+  return m;
+}
+
+/*
+** Fill the sign flips.  They must be identical for every node and every query
+** of an index - a code and a query rotated differently are incomparable - so
+** they come from a fixed seed and are rebuilt on each open rather than stored.
+*/
+static int diskAnnRotInit(DiskAnnIndex *pIndex){
+  u64 seed = 0xD1B54A32D192ED03ULL;
+  int nBytes, i;
+
+  if( !pIndex->nRabitq ){
+    pIndex->aFlip = NULL;
+    return SQLITE_OK;
+  }
+  nBytes = (DISKANN_ROT_ROUNDS * pIndex->nRotDims + 7) / 8;
+  pIndex->aFlip = sqlite3_malloc(nBytes);
+  if( pIndex->aFlip == NULL ){
+    return SQLITE_NOMEM_BKPT;
+  }
+  for(i = 0; i < nBytes; i++){
+    u64 z;
+    seed += 0x9E3779B97F4A7C15ULL;
+    z = seed;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    pIndex->aFlip[i] = (u8)(z >> 32);
+  }
+  return SQLITE_OK;
+}
+
+/*
+** Rotate pVector into aOut: normalize to the unit sphere, zero-pad to
+** nRotDims, then alternate sign flips with the Hadamard transform.
+**
+** Normalizing here is what makes c = 0 the reference point.  Under the cosine
+** metric that loses nothing, because the metric already ignores magnitude and
+** a vector's direction is all there is to encode.  RaBitQ proper subtracts a
+** centroid first, which shrinks the residuals it has to quantize; that is a
+** further gain available to this code and not taken yet.
+*/
+static void diskAnnRotate(const DiskAnnIndex *pIndex, const Vector *pVector, float *aOut){
+  const float *e;
+  int m = pIndex->nRotDims;
+  int r, i, len;
+  double norm = 0;
+
+  assert( pIndex->nRabitq && pIndex->aFlip != NULL );
+  assert( pVector->type == pIndex->nNodeVectorType );
+  assert( pIndex->nNodeVectorType == VECTOR_TYPE_FLOAT32 );
+  e = pVector->data;
+
+  for(i = 0; i < pIndex->nVectorDims; i++){
+    norm += (double)e[i] * (double)e[i];
+  }
+  norm = norm > 0 ? sqrt(norm) : 1.0;
+  for(i = 0; i < pIndex->nVectorDims; i++){
+    aOut[i] = (float)(e[i] / norm);
+  }
+  for(i = pIndex->nVectorDims; i < m; i++){
+    aOut[i] = 0;
+  }
+
+  for(r = 0; r < DISKANN_ROT_ROUNDS; r++){
+    int iBase = r * m;
+    float scale;
+    for(i = 0; i < m; i++){
+      int iBit = iBase + i;
+      if( (pIndex->aFlip[iBit >> 3] & (1 << (iBit & 7))) == 0 ){
+        aOut[i] = -aOut[i];
+      }
+    }
+    /* in-place Walsh-Hadamard; it scales the norm by sqrt(m), undone below */
+    for(len = 1; len < m; len <<= 1){
+      for(i = 0; i < m; i += len << 1){
+        int j;
+        for(j = i; j < i + len; j++){
+          float a = aOut[j], b = aOut[j + len];
+          aOut[j] = a + b;
+          aOut[j + len] = a - b;
+        }
+      }
+    }
+    scale = (float)(1.0 / sqrt((double)m));
+    for(i = 0; i < m; i++){
+      aOut[i] *= scale;
+    }
+  }
+}
+
+/*
+** Write the RaBitQ code for an already-rotated unit vector: one sign bit per
+** rotated coordinate, then the normalizer.
+**
+** The normalizer is <code, vector>, the cosine between the vector and the
+** corner of the hypercube it was snapped to.  Dividing by it is what makes the
+** estimate unbiased: the code systematically under-reports inner products,
+** by exactly this factor in expectation, and it varies from vector to vector by
+** several percent - enough to matter when the whole job is ranking neighbours
+** against one another.
+**
+** With all coordinates of the code equal to +-1/sqrt(m), that cosine is just
+** the L1 norm of the rotated vector over sqrt(m).  It lands near sqrt(2/pi) for
+** a direction with no structure, and above it for one the hypercube happens to
+** suit.  It is also always in (0,1], which is what lets a single byte hold it.
+*/
+#define DISKANN_RABITQ_NORM_TYPICAL 0.7978845608028654  /* sqrt(2/pi) */
+
+static void diskAnnRabitqFill(const DiskAnnIndex *pIndex, const float *aRot, u8 *pOut){
+  int m = pIndex->nRotDims;
+  int nCode = m / 8;
+  double sum = 0;
+  int i;
+
+  memset(pOut, 0, nCode);
+  for(i = 0; i < m; i++){
+    if( aRot[i] >= 0 ){
+      pOut[i >> 3] |= (u8)(1 << (i & 7));
+    }
+    sum += aRot[i] < 0 ? -(double)aRot[i] : (double)aRot[i];
+  }
+  sum /= sqrt((double)m);
+  if( pIndex->nNormBytes == (int)sizeof(float) ){
+    float a = (float)sum;
+    memcpy(pOut + nCode, &a, sizeof(a));
+  }else if( pIndex->nNormBytes == 1 ){
+    int q = (int)(sum * 255.0 + 0.5);
+    pOut[nCode] = (u8)(q < 1 ? 1 : (q > 255 ? 255 : q));
+  }
+}
+
+static float diskAnnRabitqNormalizer(const DiskAnnIndex *pIndex, const u8 *pCode){
+  const u8 *pNorm = pCode + pIndex->nRotDims / 8;
+  if( pIndex->nNormBytes == (int)sizeof(float) ){
+    float a;
+    memcpy(&a, pNorm, sizeof(a));
+    return a;
+  }
+  if( pIndex->nNormBytes == 1 ){
+    return (float)(pNorm[0] / 255.0);
+  }
+  return (float)DISKANN_RABITQ_NORM_TYPICAL;
+}
+
+/* cosine distance from a cosine estimate, with the estimate kept in range */
+static float diskAnnCosDistance(float cosEst){
+  if( cosEst > 1 ){
+    cosEst = 1;
+  }else if( cosEst < -1 ){
+    cosEst = -1;
+  }
+  return 1 - cosEst;
+}
+
+/*
+** Estimate the distance between the vector a stored code stands for and a
+** vector we hold in full precision, already rotated.
+**
+** <code, query> is a plain sum of the query's rotated coordinates with the
+** code's signs, so this is one pass over the dimensions and no multiplies.
+** Dividing by the code's normalizer turns it from an estimate of the code's
+** inner product into an unbiased estimate of the vector's.
+**
+** Only the stored side is quantized, which is the asymmetry that matters: the
+** query keeps all its precision, and the error is the quantization of one
+** operand rather than of both.
+*/
+static float diskAnnRabitqEstimate(
+  const DiskAnnIndex *pIndex,
+  const u8 *pCode,
+  const float *aRot
+){
+  int m = pIndex->nRotDims;
+  double dot = 0;
+  float a;
+  int i;
+
+  for(i = 0; i < m; i++){
+    if( pCode[i >> 3] & (1 << (i & 7)) ){
+      dot += aRot[i];
+    }else{
+      dot -= aRot[i];
+    }
+  }
+  a = diskAnnRabitqNormalizer(pIndex, pCode);
+  if( a <= 0 ){
+    return 0;
+  }
+  return diskAnnCosDistance((float)(dot / (sqrt((double)m) * (double)a)));
+}
+
+/*
+** Estimate the distance between the vectors two stored codes stand for.
+**
+** Used where neither vector is in hand - pruning compares two neighbours of a
+** node, and a node's block holds codes for both and vectors for neither.  With
+** both sides quantized the inner product of the two codes is 1 - 2*hamming/m,
+** and it is shrunk by both normalizers rather than one, so this is the weaker
+** estimator; it is simply all that path has.
+*/
+static float diskAnnRabitqEstimateSym(
+  const DiskAnnIndex *pIndex,
+  const u8 *pCodeA,
+  const u8 *pCodeB
+){
+  int m = pIndex->nRotDims;
+  int nCode = m / 8;
+  int i, hamming = 0;
+  float aA, aB, denom;
+
+  for(i = 0; i < nCode; i++){
+    unsigned x = (unsigned)(pCodeA[i] ^ pCodeB[i]);
+#if defined(__GNUC__) || defined(__clang__)
+    hamming += __builtin_popcount(x);
+#else
+    while( x ){ hamming += x & 1; x >>= 1; }
+#endif
+  }
+  aA = diskAnnRabitqNormalizer(pIndex, pCodeA);
+  aB = diskAnnRabitqNormalizer(pIndex, pCodeB);
+  denom = aA * aB;
+  if( denom <= 0 ){
+    return 0;
+  }
+  return diskAnnCosDistance((float)(((double)m - 2.0 * hamming) / ((double)m * denom)));
+}
+
+/*
+** Everything this index keeps about a vector on the edges that point at it,
+** plus the rotated copy the asymmetric estimator needs.  Callers always have
+** the vector in hand already, so this costs no I/O.
+*/
+static void diskAnnProbeFill(const DiskAnnIndex *pIndex, DiskAnnProbe *pProbe, const Vector *pVector){
+  u8 *pOut = pProbe->aPayload;
   if( pIndex->nHashBits > 0 ){
     diskAnnSimHash(pIndex, pVector, pOut);
   }
   if( pIndex->nPivots > 0 ){
     diskAnnPivotDists(pIndex, pVector, (float*)(pOut + pIndex->nHashBytes));
   }
+  if( pIndex->nRabitq ){
+    diskAnnRotate(pIndex, pVector, pProbe->aRot);
+    diskAnnRabitqFill(pIndex, pProbe->aRot,
+                      pOut + pIndex->nHashBytes + pIndex->nPivots * (int)sizeof(float));
+  }
+}
+
+/* allocate a probe's buffers; nothing is allocated when no estimator wants one */
+static int diskAnnProbeInit(const DiskAnnIndex *pIndex, DiskAnnProbe *pProbe){
+  pProbe->aPayload = NULL;
+  pProbe->aRot = NULL;
+  if( !VECTOR_FORMAT_NO_EDGE_VECTOR(pIndex->nFormatVersion) ){
+    return SQLITE_OK;
+  }
+  if( diskAnnEdgePayload(pIndex) > 0 ){
+    pProbe->aPayload = sqlite3_malloc(diskAnnEdgePayload(pIndex));
+    if( pProbe->aPayload == NULL ){
+      return SQLITE_NOMEM_BKPT;
+    }
+  }
+  if( pIndex->nRabitq ){
+    pProbe->aRot = sqlite3_malloc64(sizeof(float) * (u64)pIndex->nRotDims);
+    if( pProbe->aRot == NULL ){
+      sqlite3_free(pProbe->aPayload);
+      pProbe->aPayload = NULL;
+      return SQLITE_NOMEM_BKPT;
+    }
+  }
+  return SQLITE_OK;
+}
+
+static void diskAnnProbeFree(DiskAnnProbe *pProbe){
+  sqlite3_free(pProbe->aPayload);
+  sqlite3_free(pProbe->aRot);
+  pProbe->aPayload = NULL;
+  pProbe->aRot = NULL;
 }
 
 static int diskAnnHashHamming(const DiskAnnIndex *pIndex, const u8 *pA, const u8 *pB){
@@ -728,6 +1047,81 @@ static float diskAnnEstimateDistance(const DiskAnnIndex *pIndex, float distCA, f
     estimate = estimate <= 0 ? 0 : sqrt(estimate);
   }
   return estimate <= 0 ? 0 : estimate;
+}
+
+/*
+** Estimate the distance between the neighbour an edge points at, known only by
+** what the block stores about it, and a vector we hold in full precision.
+**
+** fallback is the triangle estimate from the distances already in the block,
+** which is what is left when no payload is kept at all.  The estimators are
+** tried in increasing order of how much they know, each overriding the last:
+** the pivots are lower bounds on the same quantity so the larger wins, while
+** the hash and the RaBitQ code estimate the distance outright.
+*/
+static float diskAnnEstimateToProbe(
+  const DiskAnnIndex *pIndex,
+  const u8 *pEdgePayload,
+  const DiskAnnProbe *pProbe,
+  float fallback
+){
+  float est = fallback;
+
+  if( pProbe == NULL || pProbe->aPayload == NULL || pEdgePayload == NULL ){
+    return est;
+  }
+  if( pIndex->nPivots > 0 ){
+    float bound = diskAnnEstimateFromPivots(pIndex,
+                    diskAnnPayloadPivots(pIndex, pEdgePayload),
+                    diskAnnPayloadPivots(pIndex, pProbe->aPayload));
+    if( bound > est ){
+      est = bound;
+    }
+  }
+  if( pIndex->nHashBits > 0 ){
+    est = diskAnnEstimateFromHash(pIndex,
+            diskAnnHashHamming(pIndex, pEdgePayload, pProbe->aPayload));
+  }
+  if( pIndex->nRabitq ){
+    est = diskAnnRabitqEstimate(pIndex,
+            diskAnnPayloadRabitq(pIndex, pEdgePayload), pProbe->aRot);
+  }
+  return est;
+}
+
+/*
+** Estimate the distance between the neighbours two edges of the same node point
+** at.  Neither vector is in hand, so every estimator here is the symmetric one.
+*/
+static float diskAnnEstimateEdgeToEdge(
+  const DiskAnnIndex *pIndex,
+  const u8 *pPayloadA,
+  const u8 *pPayloadB,
+  float fallback
+){
+  float est = fallback;
+
+  if( pPayloadA == NULL || pPayloadB == NULL ){
+    return est;
+  }
+  if( pIndex->nPivots > 0 ){
+    float bound = diskAnnEstimateFromPivots(pIndex,
+                    diskAnnPayloadPivots(pIndex, pPayloadA),
+                    diskAnnPayloadPivots(pIndex, pPayloadB));
+    if( bound > est ){
+      est = bound;
+    }
+  }
+  if( pIndex->nHashBits > 0 ){
+    est = diskAnnEstimateFromHash(pIndex,
+            diskAnnHashHamming(pIndex, pPayloadA, pPayloadB));
+  }
+  if( pIndex->nRabitq ){
+    est = diskAnnRabitqEstimateSym(pIndex,
+            diskAnnPayloadRabitq(pIndex, pPayloadA),
+            diskAnnPayloadRabitq(pIndex, pPayloadB));
+  }
+  return est;
 }
 
 void nodeBinInit(const DiskAnnIndex *pIndex, BlobSpot *pBlobSpot, u64 nRowid, Vector *pVector){
@@ -875,7 +1269,7 @@ int diskAnnCreateIndex(
   const char **pzErrMsg
 ){
   int rc;
-  int type, dims, metric, neighbours, edgePayload;
+  int type, dims, metric, neighbours, edgePayload, rabitq, rabitqBytes, normBytes;
   u64 maxNeighborsParam, blockSizeBytes, hashBits, nPivots;
   char *zSql;
   const char *zRowidColumnName;
@@ -940,7 +1334,31 @@ int diskAnnCreateIndex(
   if( vectorIdxParamsPutU64(pParams, VECTOR_PIVOTS_PARAM_ID, nPivots) != 0 ){
     return SQLITE_ERROR;
   }
-  edgePayload = (int)((hashBits + 7) / 8 + nPivots * sizeof(float));
+  /* RaBitQ encodes a direction only - it normalizes to the unit sphere and keeps
+  ** no magnitude - so it can answer for the cosine metric and not for l2, which
+  ** needs the lengths the normalization threw away.  Same restriction, and for
+  ** the same reason, as compress_neighbors=float1bit above. */
+  rabitq = vectorIdxParamsGetU64(pParams, VECTOR_RABITQ_PARAM_ID) != 0;
+  if( rabitq && metric != VECTOR_METRIC_TYPE_COS ){
+    *pzErrMsg = "rabitq available only for cosine metric";
+    return SQLITE_ERROR;
+  }
+  if( vectorIdxParamsPutU64(pParams, VECTOR_RABITQ_PARAM_ID, rabitq) != 0 ){
+    return SQLITE_ERROR;
+  }
+  normBytes = (int)vectorIdxParamsGetU64(pParams, VECTOR_RABITQ_NORM_PARAM_ID);
+  if( !vectorIdxParamsHas(pParams, VECTOR_RABITQ_NORM_PARAM_ID) ){
+    normBytes = VECTOR_RABITQ_NORM_DEFAULT;
+  }
+  if( normBytes != 0 && normBytes != 1 && normBytes != (int)sizeof(float) ){
+    *pzErrMsg = "rabitq_norm must be 0, 1 or 4";
+    return SQLITE_ERROR;
+  }
+  if( vectorIdxParamsPutU64(pParams, VECTOR_RABITQ_NORM_PARAM_ID, normBytes) != 0 ){
+    return SQLITE_ERROR;
+  }
+  rabitqBytes = rabitq ? diskAnnRotDimsFor(dims) / 8 + normBytes : 0;
+  edgePayload = (int)((hashBits + 7) / 8 + nPivots * sizeof(float)) + rabitqBytes;
 
   maxNeighborsParam = vectorIdxParamsGetU64(pParams, VECTOR_MAX_NEIGHBORS_PARAM_ID);
   if( maxNeighborsParam == 0 ){
@@ -1444,13 +1862,11 @@ static int diskAnnSearchCtxInit(const DiskAnnIndex *pIndex, DiskAnnSearchCtx *pC
   }
   loadVectorPair(&pCtx->query, pQuery);
 
-  pCtx->aQueryPayload = NULL;
-  if( diskAnnEdgePayload(pIndex) > 0 && VECTOR_FORMAT_NO_EDGE_VECTOR(pIndex->nFormatVersion) ){
-    pCtx->aQueryPayload = sqlite3_malloc(diskAnnEdgePayload(pIndex));
-    if( pCtx->aQueryPayload == NULL ){
-      return SQLITE_NOMEM_BKPT;
-    }
-    diskAnnPayloadFill(pIndex, pCtx->query.pNode, pCtx->aQueryPayload);
+  if( diskAnnProbeInit(pIndex, &pCtx->queryProbe) != SQLITE_OK ){
+    return SQLITE_NOMEM_BKPT;
+  }
+  if( pCtx->queryProbe.aPayload != NULL ){
+    diskAnnProbeFill(pIndex, &pCtx->queryProbe, pCtx->query.pNode);
   }
 
   pCtx->aDistances = sqlite3_malloc(maxCandidates * sizeof(double));
@@ -1480,6 +1896,7 @@ static int diskAnnSearchCtxInit(const DiskAnnIndex *pIndex, DiskAnnSearchCtx *pC
   if( pCtx->aTopCandidates != NULL ){
     sqlite3_free(pCtx->aTopCandidates);
   }
+  diskAnnProbeFree(&pCtx->queryProbe);
   deinitVectorPair(&pCtx->query);
   return SQLITE_NOMEM_BKPT;
 }
@@ -1502,7 +1919,7 @@ static void diskAnnSearchCtxDeinit(DiskAnnSearchCtx *pCtx){
     diskAnnNodeFree(pNode);
     pNode = pNext;
   }
-  sqlite3_free(pCtx->aQueryPayload);
+  diskAnnProbeFree(&pCtx->queryProbe);
   sqlite3_free(pCtx->aCandidates);
   sqlite3_free(pCtx->aDistances);
   sqlite3_free(pCtx->aTopCandidates);
@@ -1640,7 +2057,7 @@ static int diskAnnReplaceEdgeIdx(
   u64 newRowid,
   VectorPair *pNewVector,
   VectorPair *pPlaceholder,
-  const u8 *pNewPayload,
+  const DiskAnnProbe *pNewProbe,
   float *pNodeToNew
 ) {
   int i, nEdges, nMaxEdges, iReplace = -1;
@@ -1670,24 +2087,13 @@ static int diskAnnReplaceEdgeIdx(
 
     /* dist(edge, new) is the one side of triangle (node, edge, new) we do not
     ** have: it would need the edge's own vector, which no longer lives here.
-    ** The hashes answer it directly when we keep them; otherwise all that is
-    ** left is the triangle formed by the two sides meeting at the node. */
-    edgeToNew = diskAnnEstimateDistance(pIndex, nodeToEdge, nodeToNew);
-    if( pNewPayload != NULL ){
-      const u8 *pEdgePayload = nodeBinEdgeHash(pIndex, pNodeBlob, i);
-      if( pIndex->nPivots > 0 ){
-        float bound = diskAnnEstimateFromPivots(pIndex,
-                        diskAnnPayloadPivots(pIndex, pEdgePayload),
-                        diskAnnPayloadPivots(pIndex, pNewPayload));
-        if( bound > edgeToNew ){
-          edgeToNew = bound;
-        }
-      }
-      if( pIndex->nHashBits > 0 ){
-        edgeToNew = diskAnnEstimateFromHash(pIndex,
-                      diskAnnHashHamming(pIndex, pEdgePayload, pNewPayload));
-      }
-    }
+    ** The payloads answer it directly when we keep them - and the new vector is
+    ** in hand here, so that estimate gets to be the asymmetric one; otherwise
+    ** all that is left is the triangle formed by the two sides meeting at the
+    ** node. */
+    edgeToNew = diskAnnEstimateToProbe(pIndex,
+                  nodeBinEdgeHash(pIndex, pNodeBlob, i), pNewProbe,
+                  diskAnnEstimateDistance(pIndex, nodeToEdge, nodeToNew));
     if( nodeToNew > pIndex->pruningAlpha * edgeToNew ){
       return -1;
     }
@@ -1737,26 +2143,14 @@ static void diskAnnPruneEdges(const DiskAnnIndex *pIndex, BlobSpot *pNodeBlob, i
       continue;
     }
 
-    /* Both the hint and this edge are neighbours of the node, so both hashes
-    ** are right here; failing that the node is again the common vertex and
-    ** both legs of the triangle are stored. */
-    hintToEdge = diskAnnEstimateDistance(pIndex, nodeToHint, nodeToEdge);
-    if( diskAnnEdgePayload(pIndex) > 0 ){
-      const u8 *pHintPayload = nodeBinEdgeHash(pIndex, pNodeBlob, iInserted);
-      const u8 *pEdgePayload = nodeBinEdgeHash(pIndex, pNodeBlob, i);
-      if( pIndex->nPivots > 0 ){
-        float bound = diskAnnEstimateFromPivots(pIndex,
-                        diskAnnPayloadPivots(pIndex, pHintPayload),
-                        diskAnnPayloadPivots(pIndex, pEdgePayload));
-        if( bound > hintToEdge ){
-          hintToEdge = bound;
-        }
-      }
-      if( pIndex->nHashBits > 0 ){
-        hintToEdge = diskAnnEstimateFromHash(pIndex,
-                       diskAnnHashHamming(pIndex, pHintPayload, pEdgePayload));
-      }
-    }
+    /* Both the hint and this edge are neighbours of the node, so both payloads
+    ** are right here - but neither vector is, so this is the symmetric estimate.
+    ** Failing a payload the node is again the common vertex and both legs of the
+    ** triangle are stored. */
+    hintToEdge = diskAnnEstimateEdgeToEdge(pIndex,
+                   nodeBinEdgeHash(pIndex, pNodeBlob, iInserted),
+                   nodeBinEdgeHash(pIndex, pNodeBlob, i),
+                   diskAnnEstimateDistance(pIndex, nodeToHint, nodeToEdge));
     if( nodeToEdge > pIndex->pruningAlpha * hintToEdge ){
       nodeBinDeleteEdge(pIndex, pNodeBlob, i);
       nEdges--;
@@ -1877,28 +2271,15 @@ static int diskAnnSearchInternal(DiskAnnIndex *pIndex, DiskAnnSearchCtx *pCtx, u
         continue;
       }
 
-      /* Routing: rank the neighbour without reading it.  Both the pivots and
-      ** the hash say something about where the neighbour is relative to the
-      ** query; the single-reference estimate cannot, because every neighbour of
-      ** this candidate shares the same dist(candidate, query). */
-      edgeDistance = diskAnnEstimateDistance(pIndex, candidateToEdge, distance);
-      if( pCtx->aQueryPayload != NULL ){
-        const u8 *pEdgePayload = nodeBinEdgeHash(pIndex, pCandidateBlob, i);
-        if( pIndex->nPivots > 0 ){
-          float bound = diskAnnEstimateFromPivots(pIndex,
-                          diskAnnPayloadPivots(pIndex, pEdgePayload),
-                          diskAnnPayloadPivots(pIndex, pCtx->aQueryPayload));
-          /* both are lower bounds on the same quantity, so the larger is the
-          ** better one; the pivots are what can tell neighbours apart */
-          if( bound > edgeDistance ){
-            edgeDistance = bound;
-          }
-        }
-        if( pIndex->nHashBits > 0 ){
-          edgeDistance = diskAnnEstimateFromHash(pIndex,
-                           diskAnnHashHamming(pIndex, pEdgePayload, pCtx->aQueryPayload));
-        }
-      }
+      /* Routing: rank the neighbour without reading it.  The payload is what
+      ** says where the neighbour is relative to the query; the single-reference
+      ** estimate cannot, because every neighbour of this candidate shares the
+      ** same dist(candidate, query).  The query is in full precision throughout
+      ** the search, so this is the asymmetric estimate - the accurate one. */
+      edgeDistance = diskAnnEstimateToProbe(pIndex,
+                       nodeBinEdgeHash(pIndex, pCandidateBlob, i),
+                       &pCtx->queryProbe,
+                       diskAnnEstimateDistance(pIndex, candidateToEdge, distance));
       iInsert = diskAnnSearchCtxShouldAddCandidate(pIndex, pCtx, edgeDistance);
       if( iInsert < 0 ){
         continue;
@@ -2019,7 +2400,9 @@ int diskAnnInsert(
   DiskAnnNode *pVisited;
   DiskAnnSearchCtx ctx;
   VectorPair vInsert, vCandidate;
-  u8 *aNewPayload = NULL, *aVisitedPayload = NULL;
+  DiskAnnProbe newProbe, visitedProbe;
+  newProbe.aPayload = NULL; newProbe.aRot = NULL;
+  visitedProbe.aPayload = NULL; visitedProbe.aRot = NULL;
   vInsert.pNode = NULL; vInsert.pEdge = NULL;
   vCandidate.pNode = NULL; vCandidate.pEdge = NULL;
 
@@ -2034,16 +2417,14 @@ int diskAnnInsert(
 
   DiskAnnTrace(("diskAnnInset started\n"));
 
-  if( VECTOR_FORMAT_NO_EDGE_VECTOR(pIndex->nFormatVersion) && diskAnnEdgePayload(pIndex) > 0 ){
-    int nPayload = diskAnnEdgePayload(pIndex);
-    aNewPayload = sqlite3_malloc(nPayload);
-    aVisitedPayload = sqlite3_malloc(nPayload);
-    if( aNewPayload == NULL || aVisitedPayload == NULL ){
-      sqlite3_free(aNewPayload);
-      sqlite3_free(aVisitedPayload);
-      return SQLITE_NOMEM_BKPT;
-    }
-    diskAnnPayloadFill(pIndex, pVectorInRow->pVector, aNewPayload);
+  if( diskAnnProbeInit(pIndex, &newProbe) != SQLITE_OK
+   || diskAnnProbeInit(pIndex, &visitedProbe) != SQLITE_OK ){
+    diskAnnProbeFree(&newProbe);
+    diskAnnProbeFree(&visitedProbe);
+    return SQLITE_NOMEM_BKPT;
+  }
+  if( newProbe.aPayload != NULL ){
+    diskAnnProbeFill(pIndex, &newProbe, pVectorInRow->pVector);
   }
 
   rc = diskAnnSearchCtxInit(pIndex, &ctx, pVectorInRow->pVector, pIndex->insertL, 1, DISKANN_BLOB_WRITABLE);
@@ -2107,18 +2488,18 @@ int diskAnnInsert(
 
     nodeBinVector(pIndex, pVisited->pBlobSpot, &nodeVector);
     loadVectorPair(&vCandidate, &nodeVector);
-    /* A node's own hash lives in the blocks that point at it, not in its own,
+    /* A node's own payload lives in the blocks that point at it, not in its own,
     ** so recompute it here - the vector is already in hand from the block the
     ** search read, and this costs no I/O. */
-    if( aVisitedPayload != NULL ){
-      diskAnnPayloadFill(pIndex, &nodeVector, aVisitedPayload);
+    if( visitedProbe.aPayload != NULL ){
+      diskAnnProbeFill(pIndex, &visitedProbe, &nodeVector);
     }
 
-    iReplace = diskAnnReplaceEdgeIdx(pIndex, pBlobSpot, pVisited->nRowid, &vCandidate, &vInsert, aVisitedPayload, &nodeToNew);
+    iReplace = diskAnnReplaceEdgeIdx(pIndex, pBlobSpot, pVisited->nRowid, &vCandidate, &vInsert, &visitedProbe, &nodeToNew);
     if( iReplace == -1 ){
       continue;
     }
-    nodeBinReplaceEdge(pIndex, pBlobSpot, iReplace, pVisited->nRowid, nodeToNew, aVisitedPayload);
+    nodeBinReplaceEdge(pIndex, pBlobSpot, iReplace, pVisited->nRowid, nodeToNew, visitedProbe.aPayload);
     diskAnnPruneEdges(pIndex, pBlobSpot, iReplace, &vInsert);
   }
 
@@ -2128,11 +2509,11 @@ int diskAnnInsert(
     int iReplace;
     float nodeToNew;
 
-    iReplace = diskAnnReplaceEdgeIdx(pIndex, pVisited->pBlobSpot, nNewRowid, &vInsert, &vCandidate, aNewPayload, &nodeToNew);
+    iReplace = diskAnnReplaceEdgeIdx(pIndex, pVisited->pBlobSpot, nNewRowid, &vInsert, &vCandidate, &newProbe, &nodeToNew);
     if( iReplace == -1 ){
       continue;
     }
-    nodeBinReplaceEdge(pIndex, pVisited->pBlobSpot, iReplace, nNewRowid, nodeToNew, aNewPayload);
+    nodeBinReplaceEdge(pIndex, pVisited->pBlobSpot, iReplace, nNewRowid, nodeToNew, newProbe.aPayload);
     diskAnnPruneEdges(pIndex, pVisited->pBlobSpot, iReplace, &vCandidate);
 
     rc = blobSpotFlush(pIndex, pVisited->pBlobSpot);
@@ -2158,8 +2539,8 @@ out:
   if( pBlobSpot != NULL ){
     blobSpotFree(pBlobSpot);
   }
-  sqlite3_free(aNewPayload);
-  sqlite3_free(aVisitedPayload);
+  diskAnnProbeFree(&newProbe);
+  diskAnnProbeFree(&visitedProbe);
   diskAnnSearchCtxDeinit(&ctx);
   return rc;
 }
@@ -2267,6 +2648,11 @@ int diskAnnOpenIndex(
   pIndex->nHashBytes = 0;
   pIndex->nPivots = 0;
   pIndex->aPivot = NULL;
+  pIndex->nRabitq = 0;
+  pIndex->nRotDims = 0;
+  pIndex->nNormBytes = 0;
+  pIndex->nRabitqBytes = 0;
+  pIndex->aFlip = NULL;
   pIndex->zDbSName = sqlite3DbStrDup(db, zDbSName);
   pIndex->zName = sqlite3DbStrDup(db, zIdxName);
   pIndex->zShadow = sqlite3MPrintf(db, "%s_shadow", zIdxName);
@@ -2327,6 +2713,24 @@ int diskAnnOpenIndex(
     return SQLITE_ERROR;
   }
 
+  /* The code is taken in a rotated space whose dimension is a power of two, so
+  ** that is what sizes both the code and the rotation - not nVectorDims. */
+  pIndex->nRabitq = vectorIdxParamsGetU64(pParams, VECTOR_RABITQ_PARAM_ID) != 0;
+  if( pIndex->nRabitq ){
+    if( pIndex->nDistanceFunc != VECTOR_METRIC_TYPE_COS ){
+      diskAnnCloseIndex(pIndex);
+      return SQLITE_ERROR;
+    }
+    pIndex->nNormBytes = (int)vectorIdxParamsGetU64(pParams, VECTOR_RABITQ_NORM_PARAM_ID);
+    if( pIndex->nNormBytes != 0 && pIndex->nNormBytes != 1
+     && pIndex->nNormBytes != (int)sizeof(float) ){
+      diskAnnCloseIndex(pIndex);
+      return SQLITE_ERROR;
+    }
+    pIndex->nRotDims = diskAnnRotDimsFor(pIndex->nVectorDims);
+    pIndex->nRabitqBytes = pIndex->nRotDims / 8 + pIndex->nNormBytes;
+  }
+
   /* Blocks written before v4 carry an array of neighbour vectors between the
   ** node vector and the edge metadata.  This build computes offsets without it,
   ** so reading such an index would silently return garbage edges. */
@@ -2345,7 +2749,7 @@ int diskAnnOpenIndex(
     pIndex->nEdgeVectorSize = vectorDataSize(compressNeighbours, pIndex->nVectorDims);
   }
 
-  if( diskAnnProjInit(pIndex) != SQLITE_OK ){
+  if( diskAnnProjInit(pIndex) != SQLITE_OK || diskAnnRotInit(pIndex) != SQLITE_OK ){
     diskAnnCloseIndex(pIndex);
     return SQLITE_NOMEM_BKPT;
   }
@@ -2367,6 +2771,7 @@ void diskAnnCloseIndex(DiskAnnIndex *pIndex){
   }
   sqlite3_free(pIndex->aProj);
   sqlite3_free(pIndex->aPivot);
+  sqlite3_free(pIndex->aFlip);
   sqlite3DbFree(pIndex->db, pIndex);
 }
 #endif /* !defined(SQLITE_OMIT_VECTOR) */
