@@ -32,7 +32,8 @@ DIR=/data/local/tmp
 adb() { command adb -s "$D" "$@"; }
 
 # A tag for this arm, so a sweep does not overwrite its own evidence.
-TAG=$(printf '%s' "${ARM:-base}" | tr -cd 'A-Za-z0-9=_' | tr '=' '-')
+TAG=$(printf '%s' "${ARM:-base}${CAP_MB:+_cap$CAP_MB}" \
+      | tr -cd 'A-Za-z0-9=_' | tr '=' '-')
 [ -n "$TAG" ] || TAG=base
 
 # ---------------------------------------------------------------- the build
@@ -92,6 +93,39 @@ fi
 # has to be gone for pinning, which the kernel only grants a file that has
 # no blocks yet.
 adb shell "rm -f $DIR/$DB*; sync"
+
+# ------------------------------------------------------- the memory cap
+#
+# Writes are asynchronous, so cutting them does not cut build time while
+# the index fits in the page cache - measured: 2.11x fewer device writes
+# made the build 15.5% *slower*.  The saving only becomes time when the
+# cache is scarce and checkpoint writes evict pages the search will read
+# back.  That is also the normal state of a phone, so CAP_MB puts the run
+# in a cgroup whose memory.max charges its page cache, which is how the
+# regime is reached deliberately rather than waited for.
+#
+# The cap has to hold the WAL as well as the index, which is why it cannot
+# be chosen independently of the checkpoint window: at 130,000 frames the
+# WAL alone is 65MB of a 135MB budget.
+CG=/sys/fs/cgroup/plogbench
+if [ -n "$CAP_MB" ]; then
+  adb shell "mkdir -p $CG 2>/dev/null; echo $((CAP_MB*1024*1024)) > $CG/memory.max" \
+    >/dev/null 2>&1
+  got=$(adb shell "cat $CG/memory.max 2>/dev/null" | tr -d '\r')
+  if [ "$got" != "$((CAP_MB*1024*1024))" ]; then
+    echo "  CAP FAILED: memory.max reads '$got', wanted $((CAP_MB*1024*1024))"
+    echo "  (needs adb root and cgroup v2 at $CG)"
+    exit 1
+  fi
+  echo "cap      ${CAP_MB} MB  (cgroup $CG)"
+  RUNPFX="echo \$\$ > $CG/cgroup.procs; "
+else
+  RUNPFX=""
+fi
+
+# The cache has to start empty or the first arm measures the previous one.
+adb shell "sync; echo 3 > /proc/sys/vm/drop_caches" >/dev/null 2>&1
+
 adb shell "cat $STAT" | tr -d '\r' > f2fs_before_$TAG.txt
 
 # $ARM has to ride inside the adb command; exported on the host it would
@@ -99,8 +133,15 @@ adb shell "cat $STAT" | tr -d '\r' > f2fs_before_$TAG.txt
 # log bytes, declaration census, whether ops and narrowing are on, whether
 # the pin took - so it is captured, not discarded.
 echo "running  [${ARM:-base}]"
-adb shell "cd $DIR && $ARM ./benchtest_arm64 $(basename $SQL) $DB" \
+adb shell "${RUNPFX}cd $DIR && $ARM ./benchtest_arm64 $(basename $SQL) $DB" \
     2>&1 | tr -d '\r' | tee run_$TAG.txt
+
+# Did the cap bind, or did the run simply never want that much?  A cap that
+# was never reached is not a capped measurement, and it looks like one.
+if [ -n "$CAP_MB" ]; then
+  peak=$(adb shell "cat $CG/memory.peak 2>/dev/null || cat $CG/memory.current 2>/dev/null" | tr -d '\r')
+  [ -n "$peak" ] && echo "cap      peak $((peak/1024/1024)) MB of ${CAP_MB} MB"
+fi
 
 adb shell "sync; cat $STAT" | tr -d '\r' > f2fs_after_$TAG.txt
 adb shell "ls -l $DIR/$DB*" | tr -d '\r' | sed 's/^/  /'
