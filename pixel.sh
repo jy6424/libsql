@@ -107,18 +107,34 @@ adb shell "rm -f $DIR/$DB*; sync"
 # The cap has to hold the WAL as well as the index, which is why it cannot
 # be chosen independently of the checkpoint window: at 130,000 frames the
 # WAL alone is 65MB of a 135MB budget.
-CG=/sys/fs/cgroup/plogbench
+# The memory controller is not always on the same hierarchy.  On this
+# Pixel cgroup2 is mounted with no controllers and memory lives on the v1
+# hierarchy at /dev/memcg, which is the usual Android arrangement; other
+# devices put it on v2.  Detect rather than assume, because writing the
+# limit to the wrong place silently succeeds at nothing.
 if [ -n "$CAP_MB" ]; then
-  adb shell "mkdir -p $CG 2>/dev/null; echo $((CAP_MB*1024*1024)) > $CG/memory.max" \
-    >/dev/null 2>&1
-  got=$(adb shell "cat $CG/memory.max 2>/dev/null" | tr -d '\r')
-  if [ "$got" != "$((CAP_MB*1024*1024))" ]; then
-    echo "  CAP FAILED: memory.max reads '$got', wanted $((CAP_MB*1024*1024))"
-    echo "  (needs adb root and cgroup v2 at $CG)"
+  NBYTE=$((CAP_MB*1024*1024))
+  if adb shell "test -f /dev/memcg/memory.limit_in_bytes" 2>/dev/null; then
+    CG=/dev/memcg/plogbench; CGLIM=memory.limit_in_bytes
+    CGPROC=tasks;            CGPEAK=memory.max_usage_in_bytes
+  elif adb shell "grep -q memory /sys/fs/cgroup/cgroup.controllers" 2>/dev/null; then
+    CG=/sys/fs/cgroup/plogbench; CGLIM=memory.max
+    CGPROC=cgroup.procs;         CGPEAK=memory.peak
+  else
+    echo "  CAP FAILED: no memory controller on either hierarchy"
+    echo "  (v1: /dev/memcg/memory.limit_in_bytes, v2: memory in cgroup.controllers)"
     exit 1
   fi
-  echo "cap      ${CAP_MB} MB  (cgroup $CG)"
-  RUNPFX="echo \$\$ > $CG/cgroup.procs; "
+  adb shell "mkdir -p $CG; echo $NBYTE > $CG/$CGLIM" >/dev/null 2>&1
+  got=$(adb shell "cat $CG/$CGLIM 2>/dev/null" | tr -d '\r')
+  if [ "$got" != "$NBYTE" ]; then
+    echo "  CAP FAILED: $CG/$CGLIM reads '$got', wanted $NBYTE"
+    exit 1
+  fi
+  # A stale peak from the previous arm would read as this arm's.
+  adb shell "echo 0 > $CG/$CGPEAK" >/dev/null 2>&1
+  echo "cap      ${CAP_MB} MB  ($CG)"
+  RUNPFX="echo \$\$ > $CG/$CGPROC; "
 else
   RUNPFX=""
 fi
@@ -139,7 +155,7 @@ adb shell "${RUNPFX}cd $DIR && $ARM ./benchtest_arm64 $(basename $SQL) $DB" \
 # Did the cap bind, or did the run simply never want that much?  A cap that
 # was never reached is not a capped measurement, and it looks like one.
 if [ -n "$CAP_MB" ]; then
-  peak=$(adb shell "cat $CG/memory.peak 2>/dev/null || cat $CG/memory.current 2>/dev/null" | tr -d '\r')
+  peak=$(adb shell "cat $CG/$CGPEAK 2>/dev/null" | tr -d '\r')
   [ -n "$peak" ] && echo "cap      peak $((peak/1024/1024)) MB of ${CAP_MB} MB"
 fi
 
