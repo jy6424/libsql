@@ -17,6 +17,32 @@
 ** storage - exactly the part a filesystem experiment is about.  Both are
 ** recorded from here on: the gap between them is the I/O wait.
 */
+/*
+** Checkpoint trigger keyed on the log's size in bytes - see where
+** LIBSQL_BENCH_WALMB is read.  gWalPeak is reported at the end: a budget
+** the run never reached is not the budget it was measured under, and it
+** looks exactly like one.
+*/
+static sqlite3_int64 gWalLimit = 0;        /* bytes, 0 = trigger on frames */
+static int gFrameLimit = SQLITE_DEFAULT_WAL_AUTOCHECKPOINT;
+static sqlite3_int64 gWalPeak = 0;
+static char gWalPath[4096];
+
+/* sqlite3_wal_hook() replaces the hook that implements
+** wal_autocheckpoint, so one hook has to serve both triggers.  It runs on
+** every arm, which is what makes the peak comparable across them. */
+static int walSizeHook(void *pUnused, sqlite3 *db, const char *zDb, int nFrame){
+  struct stat st;
+  (void)pUnused;
+  if( stat(gWalPath, &st)==0 && st.st_size>gWalPeak ) gWalPeak = st.st_size;
+  if( gWalLimit > 0 ){
+    if( st.st_size >= gWalLimit ) sqlite3_wal_checkpoint(db, zDb);
+  }else if( gFrameLimit > 0 && nFrame >= gFrameLimit ){
+    sqlite3_wal_checkpoint(db, zDb);
+  }
+  return SQLITE_OK;
+}
+
 static double wallNow(void){
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -172,16 +198,34 @@ int main(int argc, char* argv[]) {
   ** experiment. */
   {
     const char *zCkpt = getenv("LIBSQL_BENCH_AUTOCKPT");
-    if( zCkpt != NULL && zCkpt[0] != 0 ){
-      char *zSql = sqlite3_mprintf("PRAGMA wal_autocheckpoint=%d;",
-                                   atoi(zCkpt));
-      ensure(zSql != NULL, "out of memory setting autocheckpoint\n");
-      rc = sqlite3_exec(db, zSql, NULL, NULL, NULL);
-      ensure(rc == 0, "failed to set autocheckpoint: rc=%d\n", rc);
-      sqlite3_free(zSql);
-      /* On stderr with the rest of the instrumentation, so one capture holds
-      ** every claim about what this run was. */
-      fprintf(stderr, "bench: wal_autocheckpoint=%d\n", atoi(zCkpt));
+    if( zCkpt != NULL && zCkpt[0] != 0 ) gFrameLimit = atoi(zCkpt);
+  }
+
+  /* Checkpoint on the size of the log, not on the number of frames in it.
+  **
+  ** wal_autocheckpoint counts frames.  That is the same as counting bytes
+  ** only while frames are a fixed size, which they are in a physical WAL
+  ** and are not in a physiological one: here a frame runs from about 80
+  ** bytes to a full page.  At 130,000 frames the physical log is 536MB and
+  ** the physiological one is 68MB, so the two are not being asked to live
+  ** within the same budget, and on a phone the budget is bytes.
+  **
+  ** So LIBSQL_BENCH_WALMB replaces the frame trigger with a size trigger.
+  ** The hook stats the log; once per commit is nothing against the commit
+  ** itself, and it is exact, which deriving bytes from a frame count
+  ** cannot be. */
+  {
+    const char *zWalMB = getenv("LIBSQL_BENCH_WALMB");
+    if( zWalMB != NULL && zWalMB[0] != 0 ){
+      gWalLimit = (sqlite3_int64)atoi(zWalMB) * 1024 * 1024;
+    }
+    snprintf(gWalPath, sizeof(gWalPath), "%s-wal", argv[2]);
+    sqlite3_wal_hook(db, walSizeHook, NULL);
+    if( gWalLimit > 0 ){
+      fprintf(stderr, "bench: checkpoint at wal >= %lld MB\n",
+              (long long)(gWalLimit/1024/1024));
+    }else{
+      fprintf(stderr, "bench: checkpoint at %d frames\n", gFrameLimit);
     }
   }
 
@@ -362,5 +406,10 @@ int main(int argc, char* argv[]) {
   }
   rc = sqlite3_close(db);
   ensure(rc == SQLITE_OK, "failed to close db: rc=%d: %s\n", rc, sqlite3_errmsg(db));
+  /* The log's high-water mark, which is the storage the arm actually asked
+  ** the device for.  Reported for every arm, because comparing a
+  ** physiological log against a physical one at equal frame counts is
+  ** comparing them at very different sizes. */
+  fprintf(stderr, "bench: wal peak %.1f MB\n", gWalPeak / 1048576.0);
   return 0;
 }
