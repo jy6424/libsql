@@ -8114,6 +8114,12 @@ case OP_JournalMode: {    /* out2 */
 
   pBt = db->aDb[pOp->p1].pBt;
   pPager = sqlite3BtreePager(pBt);
+  if( pPager==0 ){
+    /* A storage back end with no pager (see btree_lsm.c) keeps its own log
+    ** and has no journal mode to report or change. */
+    sqlite3VdbeMemSetStr(pOut, "off", -1, SQLITE_UTF8, SQLITE_STATIC);
+    break;
+  }
   eOld = sqlite3PagerGetJournalMode(pPager);
   if( eNew==PAGER_JOURNALMODE_QUERY ) eNew = eOld;
   assert( sqlite3BtreeHoldsMutex(pBt) );

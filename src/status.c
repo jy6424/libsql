@@ -285,7 +285,7 @@ int sqlite3_db_status(
         Btree *pBt = db->aDb[i].pBt;
         if( pBt ){
           Pager *pPager = sqlite3BtreePager(pBt);
-          int nByte = sqlite3PagerMemUsed(pPager);
+          int nByte = pPager ? sqlite3PagerMemUsed(pPager) : 0;
           if( op==SQLITE_DBSTATUS_CACHE_USED_SHARED ){
             nByte = nByte / sqlite3BtreeConnectionCount(pBt);
           }
@@ -387,7 +387,7 @@ int sqlite3_db_status(
       for(i=0; i<db->nDb; i++){
         if( db->aDb[i].pBt ){
           Pager *pPager = sqlite3BtreePager(db->aDb[i].pBt);
-          sqlite3PagerCacheStat(pPager, op, resetFlag, &nRet);
+          if( pPager ) sqlite3PagerCacheStat(pPager, op, resetFlag, &nRet);
         }
       }
       *pHighwater = 0; /* IMP: R-42420-56072 */

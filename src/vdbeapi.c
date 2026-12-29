@@ -729,8 +729,12 @@ static int doWalCallbacks(sqlite3 *db){
     Btree *pBt = db->aDb[i].pBt;
     if( pBt ){
       int nEntry;
+      Pager *pPager;
       sqlite3BtreeEnter(pBt);
-      nEntry = sqlite3PagerWalCallback(sqlite3BtreePager(pBt));
+      /* A storage back end with no pager (see btree_lsm.c) has no WAL and so
+      ** never has frames to report. */
+      pPager = sqlite3BtreePager(pBt);
+      nEntry = pPager ? sqlite3PagerWalCallback(pPager) : 0;
       sqlite3BtreeLeave(pBt);
       if( nEntry>0 && db->xWalCallback && rc==SQLITE_OK ){
         rc = db->xWalCallback(db->pWalArg, db, db->aDb[i].zDbSName, nEntry);

@@ -53,6 +53,15 @@ int sqlite3StmtVtabInit(sqlite3*);
 #ifdef SQLITE_EXTRA_AUTOEXT
 int SQLITE_EXTRA_AUTOEXT(sqlite3*);
 #endif
+#ifdef SQLITE_ENABLE_LSM1
+/* The lsm1 virtual table.  Registering it statically also proves that the
+** whole LSM storage engine from ext/lsm1 is linked into the core library,
+** which is what the LSM storage back end builds upon. */
+int sqlite3_lsm_init(sqlite3*, char**, const sqlite3_api_routines*);
+static int sqlite3Lsm1Init(sqlite3 *db){
+  return sqlite3_lsm_init(db, 0, 0);
+}
+#endif
 /*
 ** An array of pointers to extension initializer functions for
 ** built-in extensions.
@@ -88,6 +97,9 @@ static int (*const sqlite3BuiltinExtensions[])(sqlite3*) = {
 #endif
 #ifdef SQLITE_ENABLE_BYTECODE_VTAB
   sqlite3VdbeBytecodeVtabInit,
+#endif
+#ifdef SQLITE_ENABLE_LSM1
+  sqlite3Lsm1Init,
 #endif
 #ifdef SQLITE_EXTRA_AUTOEXT
   SQLITE_EXTRA_AUTOEXT,
@@ -900,7 +912,7 @@ int sqlite3_db_release_memory(sqlite3 *db){
     Btree *pBt = db->aDb[i].pBt;
     if( pBt ){
       Pager *pPager = sqlite3BtreePager(pBt);
-      sqlite3PagerShrink(pPager);
+      if( pPager ) sqlite3PagerShrink(pPager);
     }
   }
   sqlite3BtreeLeaveAll(db);
@@ -926,7 +938,7 @@ int sqlite3_db_cacheflush(sqlite3 *db){
     Btree *pBt = db->aDb[i].pBt;
     if( pBt && sqlite3BtreeTxnState(pBt)==SQLITE_TXN_WRITE ){
       Pager *pPager = sqlite3BtreePager(pBt);
-      rc = sqlite3PagerFlush(pPager);
+      rc = pPager ? sqlite3PagerFlush(pPager) : SQLITE_OK;
       if( rc==SQLITE_BUSY ){
         bSeenBusy = 1;
         rc = SQLITE_OK;
@@ -2449,7 +2461,7 @@ int libsql_wal_frame_count(
 
   sqlite3_mutex_enter(db->mutex);
   pPager = sqlite3BtreePager(db->aDb[0].pBt);
-  rc = sqlite3PagerWalFrameCount(pPager, pnFrame);
+  rc = pPager ? sqlite3PagerWalFrameCount(pPager, pnFrame) : SQLITE_MISUSE_BKPT;
   sqlite3Error(db, rc);
   sqlite3_mutex_leave(db->mutex);
   return rc;
@@ -2478,7 +2490,8 @@ int libsql_wal_get_frame(
   
   sqlite3_mutex_enter(db->mutex);
   pPager = sqlite3BtreePager(db->aDb[0].pBt);
-  rc = sqlite3PagerWalReadFrameRaw(pPager, iFrame, pBuf, nBuf);
+  rc = pPager ? sqlite3PagerWalReadFrameRaw(pPager, iFrame, pBuf, nBuf)
+              : SQLITE_MISUSE_BKPT;
   sqlite3Error(db, rc);
   sqlite3_mutex_leave(db->mutex);
   
@@ -2495,7 +2508,7 @@ int libsql_wal_insert_begin(sqlite3 *db) {
 
   sqlite3_mutex_enter(db->mutex);
   pPager = sqlite3BtreePager(db->aDb[0].pBt);
-  rc = sqlite3PagerSharedLock(pPager);
+  rc = pPager ? sqlite3PagerSharedLock(pPager) : SQLITE_MISUSE_BKPT;
   if (rc != SQLITE_OK) {
     goto out_unlock;
   }
@@ -2520,7 +2533,7 @@ int libsql_wal_insert_end(sqlite3 *db) {
 
   sqlite3_mutex_enter(db->mutex);
   pPager = sqlite3BtreePager(db->aDb[0].pBt);
-  rc = sqlite3PagerWalEndCommit(pPager);
+  rc = pPager ? sqlite3PagerWalEndCommit(pPager) : SQLITE_MISUSE_BKPT;
   if (rc != SQLITE_OK) {
     goto out_unlock;
   }
@@ -4328,7 +4341,13 @@ int sqlite3_file_control(sqlite3 *db, const char *zDbName, int op, void *pArg){
     sqlite3_file *fd;
     sqlite3BtreeEnter(pBtree);
     pPager = sqlite3BtreePager(pBtree);
-    assert( pPager!=0 );
+    /* A storage back end with no pager (see btree_lsm.c) owns its files
+    ** directly and exposes no sqlite3_file to control. */
+    if( pPager==0 ){
+      sqlite3BtreeLeave(pBtree);
+      sqlite3_mutex_leave(db->mutex);
+      return SQLITE_NOTFOUND;
+    }
     fd = sqlite3PagerFile(pPager);
     assert( fd!=0 );
     if( op==SQLITE_FCNTL_FILE_POINTER ){

@@ -67,3 +67,10 @@ libsql
 /libsql.wasm
 test_libsql_f16_table.h
 test_libsql_f16
+
+# LSM storage back end build artifacts
+/sqlite3-lsm.c
+/lsmsql
+/lsmsql-rel
+/sqlite3-rel
+*.dSYM/

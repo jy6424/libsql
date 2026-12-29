@@ -91,7 +91,7 @@ TEMP_STORE = -DSQLITE_TEMP_STORE=@TEMP_STORE@
 # Add OPTIONS=... on the command line to append additional options
 # to the OPT_FEATURE_FLAGS.
 #
-OPT_FEATURE_FLAGS = @OPT_FEATURE_FLAGS@ $(OPTIONS)
+OPT_FEATURE_FLAGS = @OPT_FEATURE_FLAGS@ -DSQLITE_ENABLE_LSM1 $(OPTIONS)
 
 TCC += $(OPT_FEATURE_FLAGS) 
 
@@ -211,9 +211,21 @@ LIBOBJS0 = alter.lo analyze.lo attach.lo auth.lo \
 #
 LIBOBJS1 = sqlite3.lo
 
+# Object files for the LSM storage engine (ext/lsm1).  These are linked into
+# the core library so that LSM may be used as a storage back end, not just as
+# a loadable extension.
+#
+LSMOBJ = lsm_ckpt.lo lsm_file.lo lsm_log.lo lsm_main.lo lsm_mem.lo \
+         lsm_mutex.lo lsm_shared.lo lsm_sorted.lo lsm_str.lo lsm_tree.lo \
+         lsm_unix.lo lsm_varint.lo lsm_vtab.lo lsm_win32.lo
+
+LSMHDR = $(TOP)/ext/lsm1/lsm.h $(TOP)/ext/lsm1/lsmInt.h
+
+LSMFLAGS = -I$(TOP)/ext/lsm1 -DLSM_MUTEX_PTHREADS=1 -DSQLITE_CORE=1
+
 # Determine the real value of LIBOBJ based on the 'configure' script
 #
-LIBOBJ = $(LIBOBJS$(USE_AMALGAMATION))
+LIBOBJ = $(LIBOBJS$(USE_AMALGAMATION)) $(LSMOBJ)
 
 
 
@@ -230,6 +242,7 @@ SRC = \
   $(TOP)/src/btree.c \
   $(TOP)/src/btree.h \
   $(TOP)/src/btreeInt.h \
+  $(TOP)/src/btree_lsm.c \
   $(TOP)/src/build.c \
   $(TOP)/src/callback.c \
   $(TOP)/src/complete.c \
@@ -750,9 +763,9 @@ libtclsqlite3.la:	tclsqlite.lo libsqlite3.la
 		-version-info "8:6:8" \
 		-avoid-version
 
-sqlite3$(TEXE):	shell.c sqlite3.c $(OPT_WASM_RUNTIME_LIBRARY_TARGET)
+sqlite3$(TEXE):	shell.c sqlite3.c $(LSMOBJ) $(OPT_WASM_RUNTIME_LIBRARY_TARGET)
 	$(LTLINK) $(READLINE_FLAGS) $(SHELL_OPT) -o $@ \
-		shell.c sqlite3.c \
+		shell.c sqlite3.c $(LSMOBJ) \
 		$(LIBREADLINE) $(TLIBS) $(OPT_STATIC_LIBLIBSQL_WASM) -rpath "$(libdir)"
 
 libsql$(TEXE):	sqlite3$(TEXE)
@@ -912,6 +925,63 @@ sqlite3.c:	.target_source $(TOP)/tool/mksqlite3c.tcl src-verify$(BEXE) has_tclsh
 	cp tsrc/sqlite3ext.h .
 	cp $(TOP)/ext/session/sqlite3session.h .
 
+# The LSM storage back end.  Same sources, but btree_lsm.c in place of
+# btree.c, so it is a separate amalgamation and a separate binary.  The two
+# cannot coexist in one build; compare them by running the two binaries.
+#
+# VACUUM is not omitted: both builds share one generated parser, so the
+# grammar still reduces a VACUUM statement to a call into vacuum.c.  It is
+# left compiled and fails at run time instead, through the backup API stubs
+# in btree_lsm.c.
+LSMBT_OPT = -DSQLITE_ENABLE_LSM_BTREE=1 -DSQLITE_OMIT_SHARED_CACHE=1 \
+            -DSQLITE_OMIT_DESERIALIZE=1
+
+sqlite3-lsm.c:	.target_source $(TOP)/tool/mksqlite3c.tcl src-verify$(BEXE) has_tclsh84
+	$(TCLSH_CMD) $(TOP)/tool/mksqlite3c.tcl --lsm $(AMALGAMATION_LINE_MACROS) $(EXTRA_SRC)
+
+lsmsql$(TEXE):	shell.c sqlite3-lsm.c $(LSMOBJ)
+	$(LTLINK) $(READLINE_FLAGS) $(SHELL_OPT) $(LSMBT_OPT) $(LSMFLAGS) -o $@ \
+		shell.c sqlite3-lsm.c $(LSMOBJ) \
+		$(LIBREADLINE) $(TLIBS) -rpath "$(libdir)"
+
+# Release builds, for benchmarking only.
+#
+# A tree configured with --enable-debug compiles everything at -O0 with
+# SQLITE_DEBUG on, and timings taken from such a build say nothing: btree.c
+# carries 717 assert() calls against btree_lsm.c's 15, so the two storage
+# back ends would not even pay the same assertion tax.  These targets strip
+# exactly the four tokens configure adds for a debug build and put -DNDEBUG
+# back, so that both binaries are compiled from the same sources with the
+# same flags.  Everything else -- feature flags, threading, the shell
+# options -- is whatever this tree was configured with, identically on both
+# sides.
+#
+BENCH_CC = $(filter-out -DSQLITE_DEBUG=1 -DSQLITE_ENABLE_SELECTTRACE \
+             -DSQLITE_ENABLE_WHERETRACE -O0,$(TCC)) -DNDEBUG -O2
+
+LSMSRC = $(TOP)/ext/lsm1/lsm_ckpt.c $(TOP)/ext/lsm1/lsm_file.c \
+         $(TOP)/ext/lsm1/lsm_log.c $(TOP)/ext/lsm1/lsm_main.c \
+         $(TOP)/ext/lsm1/lsm_mem.c $(TOP)/ext/lsm1/lsm_mutex.c \
+         $(TOP)/ext/lsm1/lsm_shared.c $(TOP)/ext/lsm1/lsm_sorted.c \
+         $(TOP)/ext/lsm1/lsm_str.c $(TOP)/ext/lsm1/lsm_tree.c \
+         $(TOP)/ext/lsm1/lsm_unix.c $(TOP)/ext/lsm1/lsm_varint.c \
+         $(TOP)/ext/lsm1/lsm_vtab.c
+
+bench-binaries:	sqlite3-rel$(TEXE) lsmsql-rel$(TEXE)
+
+# The LSM sources are linked into both binaries.  This tree registers the
+# lsm1 virtual table in every build, so the b-tree binary needs them to
+# resolve; the useful side effect is that the two binaries then consist of
+# exactly the same translation units and differ only in which storage back
+# end is compiled, btree.c or btree_lsm.c.
+sqlite3-rel$(TEXE):	shell.c sqlite3.c $(LSMSRC)
+	$(BENCH_CC) $(READLINE_FLAGS) $(SHELL_OPT) $(LSMFLAGS) -o $@ \
+		shell.c sqlite3.c $(LSMSRC) $(LIBREADLINE) $(TLIBS)
+
+lsmsql-rel$(TEXE):	shell.c sqlite3-lsm.c $(LSMSRC)
+	$(BENCH_CC) $(READLINE_FLAGS) $(SHELL_OPT) $(LSMBT_OPT) $(LSMFLAGS) -o $@ \
+		shell.c sqlite3-lsm.c $(LSMSRC) $(LIBREADLINE) $(TLIBS)
+
 sqlite3r.h: sqlite3.h has_tclsh84
 	$(TCLSH_CMD) $(TOP)/tool/mksqlite3h.tcl $(TOP) --enable-recover >sqlite3r.h
 
@@ -937,6 +1007,11 @@ sqlite3-all.c:	sqlite3.c $(TOP)/tool/split-sqlite3c.tcl has_tclsh84
 #
 sqlite3.lo:	sqlite3.c
 	$(LTCOMPILE) $(TEMP_STORE) -c sqlite3.c
+
+# Rules to build the LSM storage engine from ext/lsm1.
+#
+lsm_%.lo:	$(TOP)/ext/lsm1/lsm_%.c $(LSMHDR) sqlite3.h
+	$(LTCOMPILE) $(TEMP_STORE) $(LSMFLAGS) -c $<
 
 # Rules to build the LEMON compiler generator
 #

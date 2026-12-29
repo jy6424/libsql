@@ -41,6 +41,7 @@ set addstatic 1
 set linemacros 0
 set useapicall 0
 set enable_recover 0
+set lsm_btree 0
 set srcdir tsrc
 set extrasrc [list]
 
@@ -48,6 +49,13 @@ for {set i 0} {$i<[llength $argv]} {incr i} {
   set x [lindex $argv $i]
   if {[regexp {^-?-enable-recover$} $x]} {
     set enable_recover 1
+  } elseif {[regexp {^-?-lsm$} $x]} {
+    # Build the LSM storage back end instead of the b-tree: btree_lsm.c
+    # replaces btree.c, and the three files that reach into btreeInt.h
+    # (btree.c, btmutex.c, backup.c) are left out altogether so that the
+    # b-tree's internal structure definitions never enter the amalgamation.
+    # Output goes to sqlite3-lsm.c so the b-tree amalgamation survives.
+    set lsm_btree 1
   } elseif {[regexp {^-?-nostatic$} $x]} {
     set addstatic 0
   } elseif {[regexp {^-?-linemacros(?:=([01]))?$} $x ma ulm]} {
@@ -84,7 +92,7 @@ close $in
 # Open the output file and write a header comment at the beginning
 # of the file.
 #
-set fname sqlite3.c
+set fname [expr {$lsm_btree ? "sqlite3-lsm.c" : "sqlite3.c"}]
 if {$enable_recover} { set fname sqlite3r.c }
 set out [open $fname w]
 # Force the output to use unix line endings, even on Windows.
@@ -422,6 +430,7 @@ set flist {
 
    btmutex.c
    btree.c
+   btree_lsm.c
    backup.c
 
    vdbemem.c
@@ -509,6 +518,18 @@ set flist {
 if {$enable_recover} {
   lappend flist sqlite3recover.c dbdata.c
 }
+
+# Select the storage back end.  Exactly one of btree.c and btree_lsm.c is
+# ever part of the amalgamation.  The b-tree build additionally needs
+# btmutex.c and backup.c, both of which reach into btreeInt.h; the LSM build
+# omits all three, which is what keeps btreeInt.h's definitions of Btree and
+# BtCursor out of the translation unit that btree_lsm.c defines its own in.
+set drop [expr {$lsm_btree ? {btmutex.c btree.c backup.c} : {btree_lsm.c}}]
+set flist2 [list]
+foreach file $flist {
+  if {[lsearch -exact $drop [string trim $file]]<0} {lappend flist2 $file}
+}
+set flist $flist2
 foreach file $flist {
   copy_file $srcdir/$file
 }

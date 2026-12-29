@@ -14,10 +14,13 @@
 ** API method and its associated functionality.
 */
 #include "sqliteInt.h"
-#include "btreeInt.h"
 
 /* Omit this entire file if SQLITE_ENABLE_UNLOCK_NOTIFY is not defined. */
 #ifdef SQLITE_ENABLE_UNLOCK_NOTIFY
+/* Only the code below needs the b-tree internals, and pulling them in
+** unconditionally would collide with an alternative storage back end that
+** defines Btree itself (see btree_lsm.c). */
+#include "btreeInt.h"
 
 /*
 ** Public interfaces:

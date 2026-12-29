@@ -702,12 +702,13 @@ void sqlite3Pragma(
         assert(pDb==&db->aDb[0]);
         for(ii=2; ii<db->nDb; ii++){
           pPager = sqlite3BtreePager(db->aDb[ii].pBt);
-          sqlite3PagerLockingMode(pPager, eMode);
+          if( pPager ) sqlite3PagerLockingMode(pPager, eMode);
         }
         db->dfltLockMode = (u8)eMode;
       }
+      /* A back end with no pager (see btree_lsm.c) does its own locking. */
       pPager = sqlite3BtreePager(pDb->pBt);
-      eMode = sqlite3PagerLockingMode(pPager, eMode);
+      if( pPager ) eMode = sqlite3PagerLockingMode(pPager, eMode);
     }
 
     assert( eMode==PAGER_LOCKINGMODE_NORMAL
@@ -777,7 +778,7 @@ void sqlite3Pragma(
       sqlite3DecOrHexToI64(zRight, &iLimit);
       if( iLimit<-1 ) iLimit = -1;
     }
-    iLimit = sqlite3PagerJournalSizeLimit(pPager, iLimit);
+    iLimit = pPager ? sqlite3PagerJournalSizeLimit(pPager, iLimit) : -1;
     returnSingleInt(v, iLimit);
     break;
   }

@@ -161,7 +161,8 @@ void sqlite3SystemError(sqlite3 *db, int rc){
     sqlite3BtreeEnterAll(db);
     for(ii=0; ii<db->nDb; ii++){
       if( db->aDb[ii].pBt ){
-        iErr = sqlite3PagerWalSystemErrno(sqlite3BtreePager(db->aDb[ii].pBt));
+        Pager *pPager = sqlite3BtreePager(db->aDb[ii].pBt);
+        iErr = pPager ? sqlite3PagerWalSystemErrno(pPager) : 0;
         if( iErr ){
           db->iSysErrno = iErr;
         }

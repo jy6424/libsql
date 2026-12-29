@@ -2973,6 +2973,12 @@ static int vdbeCommit(sqlite3 *db, Vdbe *p){
       needXcommit = 1;
       sqlite3BtreeEnter(pBt);
       pPager = sqlite3BtreePager(pBt);
+      /* A back end with no pager (see btree_lsm.c) needs no super-journal
+      ** and has no exclusive lock to take. */
+      if( pPager==0 ){
+        sqlite3BtreeLeave(pBt);
+        continue;
+      }
       if( db->aDb[i].safety_level!=PAGER_SYNCHRONOUS_OFF
        && aMJNeeded[sqlite3PagerGetJournalMode(pPager)]
        && sqlite3PagerIsMemdb(pPager)==0
