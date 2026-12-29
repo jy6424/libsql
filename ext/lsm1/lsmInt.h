@@ -62,6 +62,21 @@
 #define LSM_DFLT_MULTIPLE_PROCESSES 1
 #define LSM_DFLT_USE_LOG            1
 
+/*
+** Whether persisted bloom filters are built and consulted.  Compile with
+** -DLSM_BLOOM=0 to leave them out.
+**
+** Note what the switch does and does not cover.  The two Segment fields the
+** filters need are written into the checkpoint either way, so a store made
+** by one setting is readable by the other and the two can be compared on
+** the same file.  What LSM_BLOOM=0 turns off is the work: no filter is
+** built when a segment is finished, and no filter is read on a seek, which
+** is what makes it a usable baseline against the filters being on.
+*/
+#ifndef LSM_BLOOM
+# define LSM_BLOOM 1
+#endif
+
 /* Initial values for log file checksums. These are only used if the 
 ** database file does not contain a valid checkpoint.  */
 #define LSM_CKSUM0_INIT 42
@@ -409,8 +424,49 @@ struct Segment {
   LsmPgno iRoot;                   /* Root page number (if any) */
   LsmPgno nSize;                   /* Size of this run in pages */
 
+  /* Persisted bloom filter covering every key in this segment, consulted by
+  ** the LSM_SEEK_EQ path to skip the segment's b-tree descent outright.
+  **
+  ** iBloom is the first page of the filter.  It lives in a block of its own,
+  ** outside iFirst..iLastPg, so that nothing which walks a segment's pages
+  ** can wander into raw filter bits.  Zero means this segment has no filter,
+  ** which must always be read as "the key may be here": a segment holding a
+  ** range delete, or one whose filter would not fit a block, has none.
+  **
+  ** Like iFirst/iLastPg/iRoot, iBloom is a page number that must be kept
+  ** current if its block ever moves.
+  */
+  LsmPgno iBloom;                  /* First page of bloom filter, or 0 */
+  int nBloomByte;                  /* Size of the filter in bytes */
+
+  /* Search-only copy of iRoot, retained after this segment's separators
+  ** have been absorbed by a newer level.
+  **
+  ** iRoot carries two meanings that used to coincide but no longer do:
+  **   (a) no newer level has absorbed this segment's separators yet
+  **   (b) this segment can be searched on its own, via its b-tree
+  ** When a flush or merge absorbs the separators it clears iRoot to record
+  ** (a), and (b) was lost as collateral -- which matters because a bloom
+  ** skip produces no fraction-cascade pointer for the level behind it, so
+  ** that level has to be searchable on its own or a present key would be
+  ** reported missing.  iSearchRoot keeps (b).
+  **
+  ** Read it through lsmSegmentSearchRoot(), never on its own. */
+  LsmPgno iSearchRoot;             /* Retained root page, or 0 */
+
   Redirect *pRedirect;             /* Block redirects (or NULL) */
 };
+
+/*
+** The root page to search this segment from: iRoot while it still has its
+** separators, otherwise a retained iSearchRoot.  0 if the segment has
+** neither and so cannot be searched without an incoming pointer.
+**
+** Every consumer of "the root to search from" must use this rather than
+** iRoot alone.
+*/
+#define lsmSegmentSearchRoot(pSeg) \
+  ((pSeg)->iRoot ? (pSeg)->iRoot : (pSeg)->iSearchRoot)
 
 /*
 ** iSplitTopic/pSplitKey/nSplitKey:
@@ -714,6 +770,16 @@ int lsmFsFileid(lsm_db *pDb, void **ppId, int *pnId);
 /* Creating, populating, gobbling and deleting sorted runs. */
 void lsmFsGobble(lsm_db *, Segment *, LsmPgno *, int);
 int lsmFsSortedDelete(FileSystem *, Snapshot *, int, Segment *);
+
+int lsmFsIsCompressed(FileSystem *);
+
+/* Persisted bloom filters.  See the design note above
+** lsmFsBloomPersistWrite() in lsm_file.c. */
+int lsmFsBloomPersistWrite(FileSystem *, u8 *, int, LsmPgno *);
+int lsmFsBloomPersistRead(FileSystem *, LsmPgno, int, u8 **);
+int lsmFsBloomPersistFree(FileSystem *, Snapshot *, LsmPgno);
+int lsmFsBloomGet(FileSystem *, LsmPgno, int, u8 **);
+void lsmFsBloomCacheFlush(FileSystem *);
 int lsmFsSortedFinish(FileSystem *, Segment *);
 int lsmFsSortedAppend(FileSystem *, Snapshot *, Level *, int, Page **);
 int lsmFsSortedPadding(FileSystem *, Snapshot *, Segment *);

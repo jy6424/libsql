@@ -63,8 +63,8 @@
 **     0. Age of the level (least significant 16-bits). And flags mask (most
 **        significant 16-bits).
 **     1. The number of right-hand segments (nRight, possibly 0),
-**     2. Segment record for left-hand segment (8 integers defined below),
-**     3. Segment record for each right-hand segment (8 integers defined below),
+**     2. Segment record for left-hand segment (14 integers defined below),
+**     3. Segment record for each right-hand segment (14 integers below),
 **     4. If nRight>0, The number of segments involved in the merge
 **     5. if nRight>0, Current nSkip value (see Merge structure defn.),
 **     6. For each segment in the merge:
@@ -99,13 +99,17 @@
 **     1. Checksum value 1.
 **     2. Checksum value 2.
 **
-** In the above, a segment record consists of the following four 64-bit 
+** In the above, a segment record consists of the following seven 64-bit
 ** fields (converted to 2 * u32 by storing the MSW followed by LSW):
 **
 **     1. First page of array,
 **     2. Last page of array,
 **     3. Root page of array (or 0),
-**     4. Size of array in pages.
+**     4. Size of array in pages,
+**     5. First page of the segment's persisted bloom filter (or 0),
+**     6. Size of the persisted bloom filter, in bytes,
+**     7. Search-only root page retained after this segment's separators
+**        were absorbed by a newer level (or 0).
 */
 
 /*
@@ -123,11 +127,22 @@
 **   * For each level in the database that is undergoing a merge, add 
 **     the number of segments on the rhs of the level.
 **
-** A level record not undergoing a merge is 10 integers. A level record 
-** with nRhs rhs segments and (nRhs+1) input segments (i.e. including the 
-** separators from the next level) is (11*nRhs+20) integers. The maximum
-** per right-hand-side level is therefore 21 integers. So the maximum
-** size of all level records in a checkpoint is 21*40=820 integers.
+** A level record not undergoing a merge is 16 integers (was 10 before the
+** segment record grew from 8 to 14: +4 for the persisted bloom filter's
+** location and size, +2 for the retained search root).  A level record with
+** nRhs rhs segments and (nRhs+1) input segments (i.e. including the
+** separators from the next level) is (17*nRhs+26) integers, so the maximum
+** per right-hand-side level is 27.
+**
+** CHECKPOINT FORMAT CHANGE.  Fields 5-7 are new, and the format
+** carries no version number to negotiate with: the header is a fixed
+** CKPT_HDR_SIZE words with no spare slot, level records are parsed by
+** walking an index forward with no length cross-check, and the checksum
+** covers the blob as the writing build laid it out, so it still verifies.
+** A store written without these fields is therefore misparsed here, and one
+** written here is misparsed by stock ext/lsm1.  Create stores fresh with
+** this build.  Within this build the fields are always written, LSM_BLOOM
+** or not, so the two settings do share a format.
 **
 ** TODO: Before pointer values were changed from 32 to 64 bits, the above
 ** used to come to 420 bytes - leaving significant space for a free-list
@@ -314,6 +329,16 @@ static void ckptExportSegment(
   ckptAppend64(p, piOut, pSeg->iLastPg, pRc);
   ckptAppend64(p, piOut, pSeg->iRoot, pRc);
   ckptAppend64(p, piOut, pSeg->nSize, pRc);
+  /* Fields 5 and 6: the persisted bloom filter's location and size.  Always
+  ** written, even in an LSM_BLOOM=0 build, so that the two settings agree on
+  ** the format and a store made by one can be read by the other.  See the
+  ** note on the checkpoint format above. */
+  ckptAppend64(p, piOut, pSeg->iBloom, pRc);
+  ckptAppend64(p, piOut, pSeg->nBloomByte, pRc);
+  /* Field 7: the root retained after this segment's separators were
+  ** absorbed, which is what lets a bloom skip leave the level behind it
+  ** searchable.  See Segment.iSearchRoot in lsmInt.h. */
+  ckptAppend64(p, piOut, pSeg->iSearchRoot, pRc);
 }
 
 static void ckptExportLevel(
@@ -508,10 +533,15 @@ static void ckptNewSegment(
 ){
   assert( pSegment->iFirst==0 && pSegment->iLastPg==0 );
   assert( pSegment->nSize==0 && pSegment->iRoot==0 );
+  assert( pSegment->iBloom==0 && pSegment->nBloomByte==0 );
+  assert( pSegment->iSearchRoot==0 );
   pSegment->iFirst = ckptGobble64(aIn, piIn);
   pSegment->iLastPg = ckptGobble64(aIn, piIn);
   pSegment->iRoot = ckptGobble64(aIn, piIn);
   pSegment->nSize = ckptGobble64(aIn, piIn);
+  pSegment->iBloom = ckptGobble64(aIn, piIn);
+  pSegment->nBloomByte = (int)ckptGobble64(aIn, piIn);
+  pSegment->iSearchRoot = ckptGobble64(aIn, piIn);
   assert( pSegment->iFirst );
 }
 
@@ -1087,7 +1117,18 @@ int lsmCheckpointSaveWorker(lsm_db *pDb, int bFlush){
   if( rc!=LSM_OK ) return rc;
   assert( ckptChecksumOk((u32 *)p) );
 
-  assert( n<=LSM_META_RW_PAGE_SIZE );
+  /* A checkpoint has to fit the fixed-size snapshot arrays in shared memory.
+  ** This used to be an assert() alone, which says nothing in a build with
+  ** NDEBUG defined -- and then the memcpy() below would run off the end of
+  ** a 4096-byte array.  The bound was already documented as no longer
+  ** guaranteed by LSM_MAX_RHS_SEGMENTS and LSM_MAX_FREELIST_ENTRIES (see the
+  ** TODO on the level-record arithmetic at the top of this file), and the
+  ** bloom filter's two fields make each segment record longer still, so the
+  ** overflow is refused here rather than trusted not to happen. */
+  if( n>LSM_META_RW_PAGE_SIZE ){
+    lsmFree(pDb->pEnv, p);
+    return LSM_FULL;
+  }
   memcpy(pShm->aSnap2, p, n);
   lsmShmBarrier(pDb);
   memcpy(pShm->aSnap1, p, n);

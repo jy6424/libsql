@@ -1777,7 +1777,12 @@ static int seekInBtree(
   Page *pPg = 0;
   LsmBlob blob = {0, 0, 0};
 
-  iPg = pSeg->iRoot;
+  /* iSearchRoot is the root retained after this segment's separators were
+  ** absorbed by a newer level -- see its comment in lsmInt.h.  It indexes
+  ** the same pages iRoot did, so the descent below is unchanged.  The only
+  ** other caller, sortedBtreeGobble(), asserts iRoot>0 and so always takes
+  ** iRoot here. */
+  iPg = lsmSegmentSearchRoot(pSeg);
   do {
     LsmPgno *piFirst = 0;
     if( aPg ){
@@ -1858,10 +1863,24 @@ static int seekInSegment(
 ){
   LsmPgno iPtr = iPg;
   int rc = LSM_OK;
+  LsmPgno iRootUse = pPtr->pSeg->iRoot;
 
-  if( pPtr->pSeg->iRoot ){
+  /* A retained root is used ONLY when no incoming pointer arrived.  Where a
+  ** pointer exists it is still preferred: it is a precomputed answer, one
+  ** page and a binary search inside it, which a descent cannot beat for a
+  ** single lookup.  No pointer arrives exactly when the level in front was
+  ** skipped, which is the case this handles.
+  **
+  ** This must stay in step with bloomSegCanSelfSeek(): that predicate may
+  ** only say yes where this function can actually find the page without a
+  ** pointer.  If the two drifted apart, a skip would silently report a
+  ** present key as missing. */
+  if( iRootUse==0 && iPtr==0 ){
+    iRootUse = pPtr->pSeg->iSearchRoot;
+  }
+
+  if( iRootUse ){
     Page *pPg;
-    assert( pPtr->pSeg->iRoot!=0 );
     rc = seekInBtree(pCsr, pPtr->pSeg, iTopic, pKey, nKey, 0, &pPg);
     if( rc==LSM_OK ) segmentPtrSetPage(pPtr, pPg);
   }else{
@@ -1877,6 +1896,448 @@ static int seekInSegment(
     rc = segmentPtrSeek(pCsr, pPtr, iTopic, pKey, nKey, eSeek, piPtr, pbStop);
   }
   return rc;
+}
+
+/**************************************************************************
+** PERSISTED BLOOM FILTERS -- BUILD AND CONSULT
+**
+** A filter is built once per segment, right after the segment is finished
+** and therefore immutable, and is consulted only by the LSM_SEEK_EQ path to
+** skip a level's b-tree descent outright.
+**
+** Every failure mode here resolves to "no filter", never to a wrong answer:
+** Segment.iBloom stays 0 and the level is seeked exactly as it was before.
+** The one thing that must never happen is a filter that says "definitely
+** absent" about a key that is present, which is why the build gives up on a
+** segment holding a range delete, and why a filter whose header does not
+** match this build's hash scheme is ignored rather than trusted.
+**
+** A level is a candidate for skipping when it is sought with LSM_SEEK_EQ,
+** is not itself undergoing a merge (Level.nRight==0), has a filter, and the
+** level BEHIND it can be seeked without an incoming fraction-cascade
+** pointer -- see bloomSkipOk().  That last condition is the one that
+** matters: a skip produces no pointer, so it is the next position, not this
+** one, that has to stand on its own.
+**
+** Segment.iSearchRoot is what makes that condition satisfiable in a
+** database that has merged at all.  iRoot is cleared as soon as a newer
+** level absorbs a segment's separators, and without a retained copy the
+** segments worth skipping past would all have stopped qualifying.
+**
+** (LSMoVe also skips mid-merge levels, by requiring every aRhs filter to
+** answer absent -- the merge output's keys all come from its inputs.  That
+** is left out here: it needs more of the surrounding cursor machinery than
+** this port carries.)
+**
+** NOTE ON COST.  LSMoVe pairs this with a resident cache of b-tree interior
+** pages (lsmFsBtreeGet()), and a comment there reports the retained-root
+** descent costing 170.3s against 129.4s for not skipping at all -- which
+** reads as though that cache were load-bearing for this.  It is not, except
+** under memory pressure: that figure was measured under a 1GB cgroup, where
+** the mapping cannot stay resident.  With memory to spare its own benchmark
+** logs show the cache avoiding 99.9-100.0% of interior-page reads while the
+** query phase moves by -0.9% to +3.7%, because every page already comes
+** from the mapping and there are no read() calls left to avoid.  So the
+** cache is deliberately not ported, and the descent a skip creates takes
+** its interior pages from the mapping like everything else.
+**************************************************************************/
+#define BLOOM_BITS_PER_KEY   10   /* ~1.2% false positive at BLOOM_NHASH */
+#define BLOOM_NHASH           4
+#define BLOOM_MIN_BYTE        64  /* floor, so tiny segments still get one */
+
+/*
+** A persisted filter carries an 8-byte header: 4 magic bytes whose last
+** byte identifies the hash scheme, then the bit count it was built for.
+**
+** The bits mean nothing without the hash that set them, and reading a
+** filter built by one scheme with another does not degrade gracefully -- it
+** answers "definitely absent" for keys that are present, so a row silently
+** disappears from a query.  The header turns that into a filter that is
+** simply ignored.  Bump the last magic byte whenever bloomHash2(),
+** BLOOM_NHASH or the probe formula changes.
+*/
+#define BLOOM_HDR_BYTE        8
+static const u8 aBloomMagic[4] = { 0xB1, 'L', 'M', '1' };
+
+/*
+** Decode cell iCell's header on a leaf page far enough to find the key.
+*/
+static void bloomLeafCellHeader(
+  u8 *aData, int nData, int iCell,
+  int *peType, int *piOff, int *pnKey, int *pnVal
+){
+  int iOff;
+  LsmPgno dummyPtr;
+  iOff = lsmGetU16(&aData[SEGMENT_CELLPTR_OFFSET(nData, iCell)]);
+  *peType = aData[iOff];
+  iOff++;
+  iOff += GETVARINT64(&aData[iOff], dummyPtr);
+  iOff += GETVARINT32(&aData[iOff], *pnKey);
+  if( rtIsWrite(*peType) ){
+    iOff += GETVARINT32(&aData[iOff], *pnVal);
+  }else{
+    *pnVal = 0;
+  }
+  *piOff = iOff;
+}
+
+static u64 bloomHash(const void *pKey, int nKey, u64 seed){
+  const u8 *p = (const u8 *)pKey;
+  u64 h = seed;
+  int i;
+  for(i=0; i<nKey; i++){
+    h ^= (u64)p[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static u64 bloomKeyHash(const void *pKey, int nKey){
+  return bloomHash(pKey, nKey, 14695981039346656037ULL);
+}
+
+static u64 bloomMix(u64 h){
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 33;
+  h *= 0xc4ceb9fe1a85ec53ULL;
+  h ^= h >> 33;
+  return h;
+}
+
+/*
+** The two values Kirsch-Mitzenmacher needs, and they have to be
+** independent.  Running FNV-1a twice with different seeds does not give
+** that: FNV-1a is affine in its seed, so for a fixed key length the
+** difference between two seeded hashes is a constant, and the probes end up
+** correlated.  One FNV hash put through two different finalizers does give
+** it, and costs one pass over the key rather than two.
+*/
+static void bloomHash2(const void *pKey, int nKey, u64 *ph1, u64 *ph2){
+  u64 h = bloomKeyHash(pKey, nKey);
+  *ph1 = bloomMix(h);
+  *ph2 = bloomMix(h ^ 0xD6E8FEB86659FD93ULL) | 1;
+}
+
+static void bloomAddHash(u8 *aBloom, int nByte, u64 h){
+  u64 h1 = bloomMix(h);
+  u64 h2 = bloomMix(h ^ 0xD6E8FEB86659FD93ULL) | 1;
+  u64 nBits = (u64)nByte * 8;
+  int i;
+  for(i=0; i<BLOOM_NHASH; i++){
+    u64 bit = (h1 + (u64)i*h2) % nBits;
+    aBloom[bit>>3] |= (u8)(1 << (bit&7));
+  }
+}
+
+static int bloomMayContain(
+  const u8 *aBloom, int nByte,
+  const void *pKey, int nKey
+){
+  u64 h1, h2;
+  u64 nBits = (u64)nByte * 8;
+  int i;
+  bloomHash2(pKey, nKey, &h1, &h2);
+  for(i=0; i<BLOOM_NHASH; i++){
+    u64 bit = (h1 + (u64)i*h2) % nBits;
+    if( (aBloom[bit>>3] & (1 << (bit&7)))==0 ) return 0;
+  }
+  return 1;
+}
+
+/*
+** Scan every data cell in pSeg (skipping b-tree pages) and build a filter
+** covering its keys.  Synchronous, and runs at most once per segment.
+**
+** One scan, not two.  The filter has to be sized from the number of keys,
+** which is only known once the segment has been read -- but keeping one u64
+** hash per key instead of the key itself is enough to set the bits
+** afterwards, since bloomHash2() derives both probes from a single FNV hash.
+** Memory is bounded by the rule that a filter must fit one block.
+*/
+static int segmentBloomBuild(lsm_db *pDb, Segment *pSeg){
+  FileSystem *pFS = pDb->pFS;
+  lsm_env *pEnv = pDb->pEnv;
+  Page *pPg = 0;
+  int rc;
+  int nKey = 0;                   /* Keys hashed so far */
+  int nKeyAlloc = 0;              /* Slots in aHash[] */
+  u64 *aHash = 0;                 /* One hash per key */
+  int nByte;                      /* Bytes of filter bits */
+  int nStore;                     /* ...plus the header, what is written */
+  int nMaxKey;                    /* Beyond this no filter fits a block */
+  int bGiveUp = 0;                /* Range delete seen, or too many keys */
+  u8 *aBloom;
+  LsmBlob blob = {0, 0, 0};       /* Scratch for keys that span a page */
+
+  if( pSeg->iFirst==0 ) return LSM_OK;
+
+  /* lsmFsBloomPersistWrite() writes nothing for a compressed database, so
+  ** skip the scan rather than do all of this to throw it away. */
+  if( lsmFsIsCompressed(pFS) ) return LSM_OK;
+
+  {
+    int nPagesize = lsmFsPageSize(pFS);
+    int nPagePerBlock = lsmFsBlockSize(pFS) / nPagesize;
+    int nCap = nPagePerBlock * nPagesize - 8 - BLOOM_HDR_BYTE;
+    nMaxKey = (int)(((i64)nCap * 8) / BLOOM_BITS_PER_KEY);
+  }
+
+  rc = lsmFsDbPageGet(pFS, pSeg, pSeg->iFirst, &pPg);
+  while( rc==LSM_OK && pPg && bGiveUp==0 ){
+    int nData;
+    int nSkipPg = 0;              /* Following pages holding no cell */
+    u8 *aData = fsPageData(pPg, &nData);
+    if( (pageGetFlags(aData, nData) & SEGMENT_BTREE_FLAG)==0 ){
+      int nCell = pageGetNRec(aData, nData);
+      int i;
+      for(i=0; i<nCell && rc==LSM_OK; i++){
+        int eType, iOff, nKeyT, nValT;
+        void *pKeyT;
+        bloomLeafCellHeader(aData, nData, i, &eType, &iOff, &nKeyT, &nValT);
+
+        /* A range-delete marker makes this segment unfilterable.
+        **
+        ** segmentPtrSeek()'s EQ path stops the whole search when the nearest
+        ** cell is a START_DELETE below the key or an END_DELETE above it --
+        ** the key is inside an open delete range.  That happens without the
+        ** segment containing the key at all, so a filter built from the keys
+        ** present would answer "definitely absent", the level would be
+        ** skipped, the delete missed, and a stale value from an older level
+        ** returned as live.
+        **
+        ** Only topic 0 matters: the free list writes its markers with
+        ** LSM_SYSTEMKEY set and sortedKeyCompare() orders by topic first, so
+        ** a system-topic marker can never be the nearest cell for a user-key
+        ** search. */
+        if( rtTopic(eType)==0
+         && (eType & (LSM_START_DELETE|LSM_END_DELETE))!=0
+        ){
+          bGiveUp = 1;
+          break;
+        }
+
+        if( nKey==nKeyAlloc ){
+          int nNew = nKeyAlloc ? nKeyAlloc*2 : 512;
+          u64 *aNew;
+          if( nNew>nMaxKey+1 ) nNew = nMaxKey+1;
+          aNew = (u64 *)lsmReallocOrFree(pEnv, aHash, sizeof(u64)*(size_t)nNew);
+          if( aNew==0 ){
+            aHash = 0;
+            rc = LSM_NOMEM_BKPT;
+            break;
+          }
+          aHash = aNew;
+          nKeyAlloc = nNew;
+        }
+
+        rc = sortedReadData(pSeg, pPg, iOff, nKeyT, &pKeyT, &blob);
+        if( rc==LSM_OK ){
+          aHash[nKey++] = bloomKeyHash(pKeyT, nKeyT);
+          if( nKey>nMaxKey ){
+            /* More keys than any filter fitting a block can cover.  Stop
+            ** rather than read the rest of the segment to learn the same. */
+            bGiveUp = 1;
+            break;
+          }
+        }
+
+        /* How many following pages hold nothing but the tail of this record,
+        ** and so cannot contain a key?  A large record spans several pages
+        ** and only the first carries a cell, so visiting the rest does no
+        ** work.
+        **
+        ** Deliberately an UNDER-estimate.  Over-estimating would step past a
+        ** page holding a key, the filter would be missing it, and a seek
+        ** would then be told "definitely absent" about a key that is
+        ** present.  Two margins: nPagesize is larger than any page's usable
+        ** content area, and the division truncates.  A b-tree page
+        ** interleaved in the run only makes the true span longer. */
+        if( rc==LSM_OK ){
+          int iRecEnd = iOff + nKeyT + nValT;
+          int iPgEnd = SEGMENT_EOF(nData, nCell);
+          if( iRecEnd>iPgEnd ){
+            int nSkip = (iRecEnd - iPgEnd) / lsmFsPageSize(pFS);
+            if( nSkip>nSkipPg ) nSkipPg = nSkip;
+          }
+        }
+      }
+    }
+    {
+      Page *pNext = 0;
+      /* bGiveUp ends the scan: not fetching a successor leaves pPg==0 after
+      ** the release below, so the loop exits holding no page. */
+      if( rc==LSM_OK && bGiveUp==0 ){
+        rc = lsmFsDbPageNext(pSeg, pPg, 1, &pNext);
+      }
+      lsmFsPageRelease(pPg);
+      pPg = pNext;
+
+      while( rc==LSM_OK && pPg && nSkipPg>0 ){
+        pNext = 0;
+        rc = lsmFsDbPageNext(pSeg, pPg, 1, &pNext);
+        lsmFsPageRelease(pPg);
+        pPg = pNext;
+        nSkipPg--;
+      }
+    }
+  }
+
+  sortedBlobFree(&blob);
+
+  if( rc!=LSM_OK || bGiveUp || nKey==0 ){
+    lsmFree(pEnv, aHash);
+    return rc;
+  }
+
+  nByte = (nKey * BLOOM_BITS_PER_KEY + 7) / 8;
+  if( nByte<BLOOM_MIN_BYTE ) nByte = BLOOM_MIN_BYTE;
+  nStore = nByte + BLOOM_HDR_BYTE;
+
+  aBloom = (u8 *)lsmMallocZeroRc(pEnv, nStore, &rc);
+  if( rc!=LSM_OK ){
+    lsmFree(pEnv, aHash);
+    return rc;
+  }
+  memcpy(aBloom, aBloomMagic, sizeof(aBloomMagic));
+  lsmPutU32(&aBloom[4], (u32)(nByte * 8));
+  {
+    int i;
+    for(i=0; i<nKey; i++){
+      bloomAddHash(&aBloom[BLOOM_HDR_BYTE], nByte, aHash[i]);
+    }
+  }
+  lsmFree(pEnv, aHash);
+
+  {
+    LsmPgno iBloom = 0;
+    rc = lsmFsBloomPersistWrite(pFS, aBloom, nStore, &iBloom);
+    if( rc==LSM_OK ){
+      pSeg->iBloom = iBloom;
+      pSeg->nBloomByte = iBloom ? nStore : 0;
+    }
+  }
+  lsmFree(pEnv, aBloom);
+  return rc;
+}
+
+/*
+** Called once per segment, right after it finishes being written.  A
+** segment too large for the one block a filter is allowed, or one in a
+** compressed database, simply keeps iBloom==0.
+*/
+static int segmentBloomBuildAndPersist(lsm_db *pDb, Segment *pSeg){
+#if LSM_BLOOM
+  return segmentBloomBuild(pDb, pSeg);
+#else
+  unused_parameter(pDb);
+  unused_parameter(pSeg);
+  return LSM_OK;
+#endif
+}
+
+/*
+** Consult pSeg's filter for pKey/nKey.  *pbMaybe is cleared only when the
+** key is definitely absent.  Anything that goes wrong leaves it set.
+*/
+static void segmentBloomCheck(
+  lsm_db *pDb, Segment *pSeg, void *pKey, int nKey,
+  int *pbMaybe
+){
+  FileSystem *pFS = pDb->pFS;
+  u8 *aBloom = 0;
+  int rc;
+
+  *pbMaybe = 1;
+  if( pSeg->iBloom==0 ) return;
+
+  /* Borrowed pointer from the cache -- not freed here and not held past this
+  ** call.  Reading it uncached copies the whole filter per call, which costs
+  ** several times the descent this check exists to avoid. */
+  rc = lsmFsBloomGet(pFS, pSeg->iBloom, pSeg->nBloomByte, &aBloom);
+  if( rc!=LSM_OK || aBloom==0 ) return;
+
+  /* Written by a different hash scheme, or not a filter at all: leave
+  ** *pbMaybe set, so the segment is simply never skipped.  Trusting foreign
+  ** bits would lose rows. */
+  if( pSeg->nBloomByte<=BLOOM_HDR_BYTE
+   || memcmp(aBloom, aBloomMagic, sizeof(aBloomMagic))!=0
+   || lsmGetU32(&aBloom[4])!=(u32)((pSeg->nBloomByte-BLOOM_HDR_BYTE)*8)
+  ){
+    return;
+  }
+
+  *pbMaybe = bloomMayContain(&aBloom[BLOOM_HDR_BYTE],
+      pSeg->nBloomByte-BLOOM_HDR_BYTE, pKey, nKey);
+}
+
+/*
+** True if the level at aPtr[] definitely does not hold pKey, and may
+** therefore be skipped entirely by an EQ seek.  See the conditions in the
+** design note above.
+*/
+/*
+** True if pSeg can be seeked without an incoming fraction-cascade pointer.
+**
+** This must stay in step with seekInSegment(): it may only say yes where
+** that function can actually find the page on its own.  Two ways it can --
+** a root to descend (iRoot, or a retained iSearchRoot), or a segment that
+** is a single page, where the one page is the answer.  If this ever said
+** yes where seekInSegment() could not, a skip would silently report a
+** present key as missing.
+*/
+static int bloomSegCanSelfSeek(Segment *pSeg){
+  return lsmSegmentSearchRoot(pSeg)!=0
+      || (pSeg->iFirst!=0 && pSeg->iFirst==pSeg->iLastPg);
+}
+
+/*
+** True if skipping the level at aPtr[iPtr] is allowed at all, leaving aside
+** what the filter says.
+**
+** Skipping produces no fraction-cascade pointer, so what has to be checked
+** is the NEXT position, not this one: every segment of the level behind
+** this one must be reachable without an incoming pointer.  A mid-merge
+** level consumes the pointer in seekInLevel()'s rhs loop, which seeds its
+** first segment from *piPgno and then chains, so each of its rhs segments
+** is checked too.
+*/
+static int bloomSkipOk(MultiCursor *pCsr, int iPtr){
+  if( iPtr+1 < pCsr->nPtr ){
+    Level *pNextLvl = pCsr->aPtr[iPtr+1].pLevel;
+    if( bloomSegCanSelfSeek(&pNextLvl->lhs)==0 ) return 0;
+    if( pNextLvl->nRight!=0 ){
+      int j;
+      for(j=0; j<pNextLvl->nRight; j++){
+        if( bloomSegCanSelfSeek(&pNextLvl->aRhs[j])==0 ) return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static int bloomLevelDefinitelyAbsent(
+  MultiCursor *pCsr,
+  int iPtr,
+  void *pKey, int nKey
+){
+#if LSM_BLOOM
+  Level *pLvl = pCsr->aPtr[iPtr].pLevel;
+  int bMaybe = 1;
+
+  if( pLvl->nRight!=0 ) return 0;       /* Mid-merge: not a candidate */
+  if( pLvl->lhs.iBloom==0 ) return 0;   /* No filter: rules nothing out */
+  if( bloomSkipOk(pCsr, iPtr)==0 ) return 0;
+
+  segmentBloomCheck(pCsr->pDb, &pLvl->lhs, pKey, nKey, &bMaybe);
+  return !bMaybe;
+#else
+  unused_parameter(pCsr);
+  unused_parameter(iPtr);
+  unused_parameter(pKey);
+  unused_parameter(nKey);
+  return 0;
+#endif
 }
 
 /*
@@ -3081,6 +3542,22 @@ int lsmMCursorSeek(
   for(iPtr=0; iPtr<pCsr->nPtr && rc==LSM_OK && bStop==0; iPtr++){
     SegmentPtr *pPtr = &pCsr->aPtr[iPtr];
     assert( pPtr->pSeg==&pPtr->pLevel->lhs );
+
+    /* If this level has a bloom filter and it rules the key out, the whole
+    ** level can be passed over without a b-tree descent.  Only for an EQ
+    ** seek, which is terminal: a range seek goes on to build the merge tree
+    ** over every aPtr[] position and iterate, so a position that was never
+    ** seeked would feed it stale state.  The pointer is reset rather than
+    ** left holding state from a previous seek on this cursor, and iPgno is
+    ** left alone deliberately -- see the design note above
+    ** bloomLevelDefinitelyAbsent(). */
+    if( eESeek==LSM_SEEK_EQ
+     && bloomLevelDefinitelyAbsent(pCsr, iPtr, pKey, nKey)
+    ){
+      segmentPtrReset(pPtr, LSM_SEGMENTPTR_FREE_THRESHOLD);
+      continue;
+    }
+
     rc = seekInLevel(pCsr, pPtr, eESeek, iTopic, pKey, nKey, &iPgno, &bStop);
     iPtr += pPtr->pLevel->nRight;
   }
@@ -4406,6 +4883,9 @@ static int sortedNewToplevel(
     if( rc==LSM_OK && pNew->lhs.iFirst ){
       rc = lsmFsSortedFinish(pDb->pFS, &pNew->lhs);
     }
+    if( rc==LSM_OK && pNew->lhs.iFirst ){
+      rc = segmentBloomBuildAndPersist(pDb, &pNew->lhs);
+    }
     nWrite = mergeworker.nWork;
     pNew->flags &= ~LEVEL_INCOMPLETE;
     if( eTree==TREE_NONE ){
@@ -4420,6 +4900,12 @@ static int sortedNewToplevel(
     sortedFreeLevel(pDb->pEnv, pNew);
   }else{
     if( pLinked ){
+      /* The separators of this segment have just been absorbed, so iRoot is
+      ** cleared to record that.  Keep a search-only copy first: a bloom skip
+      ** leaves the level behind it without a fraction-cascade pointer, and
+      ** then this segment has to be searchable on its own.  See
+      ** Segment.iSearchRoot in lsmInt.h. */
+      pLinked->iSearchRoot = pLinked->iRoot;
       pLinked->iRoot = 0;
     }else if( pDel ){
       assert( pNew->pNext==pDel );
@@ -5042,6 +5528,9 @@ static int sortedWork(
           if( bEmpty==0 && rc==LSM_OK ){
             rc = lsmFsSortedFinish(pDb->pFS, &pLevel->lhs);
           }
+          if( bEmpty==0 && rc==LSM_OK ){
+            rc = segmentBloomBuildAndPersist(pDb, &pLevel->lhs);
+          }
 
           if( pDb->bUseFreelist ){
             Freelist *p = &pDb->pWorker->freelist;
@@ -5080,6 +5569,8 @@ static int sortedWork(
             /* Free the separators of the next level, if required. */
             if( pLevel->pMerge->nInput > pLevel->nRight ){
               assert( pLevel->pNext->lhs.iRoot );
+              /* As above: keep the root for searching before clearing it. */
+              pLevel->pNext->lhs.iSearchRoot = pLevel->pNext->lhs.iRoot;
               pLevel->pNext->lhs.iRoot = 0;
             }
 

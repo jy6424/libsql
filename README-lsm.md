@@ -143,6 +143,86 @@ storage model, not an accident of this implementation.
 Writing with open cursors is fine: `doWriteOp()` calls
 `lsmSortedSaveTreeCursors()` on every write, so cursors survive it.
 
+## Persisted bloom filters
+
+`ext/lsm1` is modified here: each segment can carry a bloom filter over its
+keys, which an `LSM_SEEK_EQ` seek consults to skip the segment's b-tree
+descent. The design follows LSMoVe's — the filter lives in a block of its
+own outside the segment's page run, several filters pack into one block, the
+build scans the segment once keeping one hash per key, 10 bits per key with
+4 probes, and an 8-byte header names the hash scheme so that a filter
+written by a different scheme is ignored rather than trusted.
+
+Build with `-DLSM_BLOOM=0` to compile them out (`make lsmsql-nobloom`). The
+switch controls only the work — no filter built, none read. The two
+Segment fields go into the checkpoint either way, so one store can be opened
+by either build and the two are directly comparable.
+
+**The checkpoint format changed.** A segment record grew from 8 to 12
+integers. Stock `ext/lsm1` misparses a store written here and vice versa, so
+create stores fresh with this build. `lsmCheckpointSaveWorker()` now refuses
+a checkpoint too large for the meta page instead of asserting, since the
+longer records make that bound easier to reach.
+
+### The retained search root
+
+A skip produces no fraction-cascade pointer for the level behind it, so that
+level has to be searchable on its own. `Segment.iRoot` is cleared the moment
+a newer level absorbs a segment's separators, which would disqualify exactly
+the segments worth skipping past, so `Segment.iSearchRoot` keeps a
+search-only copy and `seekInBtree()` descends from
+`lsmSegmentSearchRoot()`. `seekInSegment()` uses the retained root only when
+no pointer arrived — where a pointer exists it is still preferred, being a
+precomputed answer.
+
+`bloomSegCanSelfSeek()` and `seekInSegment()` must stay in step: the
+predicate may only say yes where the seek can actually find the page without
+a pointer. If they drifted apart, a skip would silently report a present key
+as missing.
+
+### Status
+
+Correctness is checked three ways. All eight differential workloads match
+the b-tree build byte for byte; a 20,000-row workload with churn returns
+identical rows under the b-tree, the filtered build and the unfiltered build
+(7,996 rows each); and a 200,000-row workload with 30,000 point lookups,
+half of them for keys that are not present, returns identical rows with
+filters on and off (12,015 each).
+
+The gain is small. On that 200,000-row workload:
+
+| | load | probe | on disk |
+|---|---|---|---|
+| `LSM_BLOOM=0` | 1774 ms | 928 ms | 58368 KB |
+| `LSM_BLOOM=1` | 1806 ms | 882 ms | 59392 KB |
+
+A 5% faster probe phase for one extra block of storage and 2% on the load.
+That is in line with what LSMoVe measures on much larger data: its filters
+rule out 42–62% of candidate positions, and its query phase moves by a
+similar few percent. A high skip rate does not convert into proportional
+time.
+
+### Why the b-tree interior page cache is not ported
+
+LSMoVe pairs the filters with a resident cache of b-tree interior pages
+(`lsmFsBtreeGet()`), and a comment there reports the retained-root descent
+costing 170.3s against 129.4s without skipping — which reads as though the
+cache were load-bearing. It is not, except under memory pressure. That
+figure was measured under a 1GB cgroup, where the mapping cannot stay
+resident.
+
+Two of LSMoVe's own benchmark logs settle it: with the cache on, it avoids
+99.9–100.0% of interior-page reads across all sixteen dataset/page-size
+configurations, and the query phase moves by −0.9% to +3.7%, averaging about
++0.3%. The reason is in the same logs:
+
+    file-system page fetches: 9226478 total = 0 from the fs cache
+                              + 9226478 mapped + 0 read()
+
+Every page already comes from the mapping; there are no `read()` calls to
+avoid. Caching interior pages holds a second copy of memory the kernel is
+already holding, which is why a 100% hit rate buys no time.
+
 ## What is left out
 
 `sqlite3BtreePager()` returns NULL, and the callers that reach for a pager

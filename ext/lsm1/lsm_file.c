@@ -208,6 +208,12 @@
 **   list contains all pages with malloc'd data that are present in the
 **   hash table and have a ref-count of zero.
 */
+
+/* Slots in the bloom filter cache, and the total bytes it may hold.  A
+** handful of slots is enough: only the live segments are ever consulted. */
+#define FS_BLOOM_CACHE_N      8
+#define FS_BLOOM_CACHE_MAX  (4*1024*1024)
+
 struct FileSystem {
   lsm_db *pDb;                    /* Database handle that owns this object */
   lsm_env *pEnv;                  /* Environment pointer */
@@ -246,6 +252,23 @@ struct FileSystem {
   int nHash;                      /* Number of hash slots in hash table */
   Page **apHash;                  /* nHash Hash slots */
   Page *pWaiting;                 /* b-tree pages waiting to be written */
+
+  /* Bloom filter storage.  iBloomBlk is the block filters are currently
+  ** being packed into, with iBloomNextPg the cursor within it; the cursor
+  ** only ever moves forward, so a filter freed from the middle of a block
+  ** leaves a hole that is not reused.  aBloomCache holds filters that have
+  ** been read back, keyed on their first page.  See the design notes above
+  ** lsmFsBloomPersistWrite() and lsmFsBloomGet(). */
+  int iBloomBlk;                  /* Block being packed, or 0 */
+  LsmPgno iBloomNextPg;           /* Next free page on that block */
+  LsmPgno iBloomLastPg;           /* Last usable page on that block */
+  struct FsBloomCacheEntry {
+    LsmPgno iBloom;               /* First page of the filter, or 0 if free */
+    int nByte;                    /* Size of aData[] */
+    u8 *aData;                    /* The filter, or 0 */
+  } aBloomCache[FS_BLOOM_CACHE_N];
+  int nBloomCacheByte;            /* Total bytes held in aBloomCache */
+  int iBloomCacheNext;            /* Round-robin eviction cursor */
 
   /* Statistics */
   int nOut;                       /* Number of outstanding pages */
@@ -755,6 +778,7 @@ void lsmFsClose(FileSystem *pFS){
     Page *pPg;
     lsm_env *pEnv = pFS->pEnv;
 
+    lsmFsBloomCacheFlush(pFS);
     assert( pFS->nOut==0 );
     pPg = pFS->pLruFirst;
     while( pPg ){
@@ -854,6 +878,14 @@ int lsmFsPageSize(FileSystem *pFS){
 */
 int lsmFsBlockSize(FileSystem *pFS){
   return pFS->nBlocksize;
+}
+
+/*
+** True if this is a compressed database.  Page addressing works differently
+** there, so the bloom filter code skips it entirely.
+*/
+int lsmFsIsCompressed(FileSystem *pFS){
+  return pFS->pCompress!=0;
 }
 
 /*
@@ -1768,6 +1800,376 @@ static int fsFreeBlock(
 /*
 ** Delete or otherwise recycle the blocks currently occupied by run pDel.
 */
+/* Defined with the cache further below, needed by the write path above it. */
+static void fsBloomCacheForget(FileSystem *, LsmPgno);
+
+/*
+** PERSISTED BLOOM FILTERS
+**
+** A segment's filter is written to a block of its own, outside the
+** segment's iFirst..iLastPg run, RocksDB-style: the filter block is
+** addressed only by Segment.iBloom and is never reached by ordinary block
+** iteration.  The alternative -- appending filter pages onto the end of the
+** segment's own run -- would require every site that walks a segment's
+** pages and skips SEGMENT_BTREE_FLAG pages to learn to skip a filter flag
+** as well; miss one and a scan that reached the trailer would read raw
+** filter bits as a cell record.
+**
+** A filter must fit in one block, but it does not get a block to itself:
+** fsBloomAlloc() packs consecutive filters into the same block.  One block
+** per filter is very expensive at this block size -- a filter is tens of
+** kilobytes against a 1MB block -- and those blocks come off the same free
+** list as data blocks, so they would also sit between the pages of the
+** segments they describe.
+**
+** A filter that does not fit is simply not written.  Segment.iBloom stays
+** 0, which every reader treats as "the key may be here", so the segment
+** misses the optimization rather than answering wrongly.  Likewise for a
+** compressed database, where page addressing works differently.
+*/
+
+/*
+** True if any segment reachable from pSnap has a filter on block iBlk,
+** ignoring filters at page iIgnore (0 to ignore none).  Blocks are shared,
+** so this is what decides whether one can go back on the free list.
+*/
+static int fsBloomBlockHasFilter(
+  FileSystem *pFS,
+  Snapshot *pSnap,
+  int iBlk,
+  LsmPgno iIgnore
+){
+  Level *pLvl;
+  for(pLvl=(pSnap ? lsmDbSnapshotLevel(pSnap) : 0); pLvl; pLvl=pLvl->pNext){
+    int i;
+    for(i=-1; i<(int)pLvl->nRight; i++){
+      Segment *pSeg = (i<0 ? &pLvl->lhs : &pLvl->aRhs[i]);
+      if( pSeg->iBloom!=0
+       && pSeg->iBloom!=iIgnore
+       && fsPageToBlock(pFS, pSeg->iBloom)==iBlk
+      ){
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+/*
+** Reserve nPg consecutive pages for a filter, packing into the block being
+** filled if they fit and allocating a fresh one otherwise.  *pbNewBlk is
+** set if this call allocated the block, so the caller can hand it back if
+** the write then fails.  *piPg is 0 when no space could be found, which is
+** not an error -- the caller then persists no filter.
+*/
+static int fsBloomAlloc(
+  FileSystem *pFS,
+  int nPg,
+  LsmPgno *piPg,
+  int *pbNewBlk
+){
+  int rc = LSM_OK;
+
+  *piPg = 0;
+  *pbNewBlk = 0;
+
+  if( pFS->iBloomBlk==0 || pFS->iBloomNextPg+nPg-1 > pFS->iBloomLastPg ){
+    int iBlk = 0;
+    int iOld = pFS->iBloomBlk;
+    rc = lsmBlockAllocate(pFS->pDb, 0, &iBlk);
+    if( rc!=LSM_OK || iBlk==0 ) return rc;
+
+    /* The block being left behind can go back on the free list if every
+    ** filter that lived on it has since been freed -- lsmFsBloomPersistFree()
+    ** refuses to free the cursor block, so this is where such a block is
+    ** swept up, as the cursor leaves it. */
+    if( iOld!=0 && fsBloomBlockHasFilter(pFS, pFS->pDb->pWorker, iOld, 0)==0 ){
+      rc = lsmBlockFree(pFS->pDb, iOld);
+      if( rc!=LSM_OK ) return rc;
+    }
+    pFS->iBloomBlk = iBlk;
+    pFS->iBloomNextPg = fsFirstPageOnBlock(pFS, iBlk);
+    pFS->iBloomLastPg = fsLastPageOnBlock(pFS, iBlk);
+    *pbNewBlk = 1;
+
+    /* Block 1 is shorter than the rest (it holds the meta pages), so even a
+    ** fresh block may not have room.  Hand it straight back rather than
+    ** keep it as the cursor: nothing would ever be written to it, and
+    ** lsmFsBloomPersistFree() only reclaims blocks that filters live on, so
+    ** keeping it would leak it for the life of the database. */
+    if( pFS->iBloomNextPg+nPg-1 > pFS->iBloomLastPg ){
+      pFS->iBloomBlk = 0;
+      pFS->iBloomNextPg = 0;
+      pFS->iBloomLastPg = 0;
+      *pbNewBlk = 0;
+      return lsmBlockRefree(pFS->pDb, iBlk);
+    }
+  }
+
+  *piPg = pFS->iBloomNextPg;
+  pFS->iBloomNextPg += nPg;
+  return LSM_OK;
+}
+
+/*
+** Write nByte bytes of filter to the database file.  *piBloom is set to the
+** first page used, or left 0 if no filter was written.
+*/
+int lsmFsBloomPersistWrite(
+  FileSystem *pFS,
+  u8 *aBloom, int nByte,
+  LsmPgno *piBloom
+){
+  int rc;
+  int nPg;
+  int bNewBlk = 0;
+  LsmPgno iPg0 = 0;
+  LsmPgno iPgLast;
+  int nOff = 0;
+  int i;
+
+  *piBloom = 0;
+  if( pFS->pCompress ) return LSM_OK;
+
+  /* Size the reservation against the smallest usable page: a first or last
+  ** page of a block reserves 4 bytes for the block-chain pointer.  The loop
+  ** writes as much as each page actually holds and may therefore finish
+  ** early, leaving at most one reserved page unused. */
+  nPg = (int)((nByte + (pFS->nPagesize-4) - 1) / (pFS->nPagesize - 4));
+
+  rc = fsBloomAlloc(pFS, nPg, &iPg0, &bNewBlk);
+  if( rc!=LSM_OK || iPg0==0 ) return rc;
+  iPgLast = iPg0 + nPg - 1;
+
+  for(i=0; iPg0+i<=iPgLast && nOff<nByte && rc==LSM_OK; i++){
+    LsmPgno iPg = iPg0 + i;
+    Page *pPg = 0;
+    int nUsable;
+    u8 *aData;
+    int nCopy;
+
+    rc = fsPageGet(pFS, 0, iPg, 1, &pPg, 0);
+    if( rc!=LSM_OK || pPg==0 ) break;
+
+    /* fsPageGet() has already adjusted aData/nData for a first or last page
+    ** of the block.  Use its values; re-deriving the adjustment here would
+    ** apply it twice and write past the end of the buffer. */
+    aData = lsmFsPageData(pPg, &nUsable);
+    nCopy = LSM_MIN(nUsable, nByte-nOff);
+    memcpy(aData, &aBloom[nOff], nCopy);
+    if( nCopy<nUsable ) memset(&aData[nCopy], 0, nUsable-nCopy);
+    nOff += nCopy;
+
+    pPg->flags |= PAGE_DIRTY;
+    {
+      int rc2 = lsmFsPageRelease(pPg);
+      if( rc==LSM_OK ) rc = rc2;
+    }
+  }
+
+  if( rc!=LSM_OK || nOff<nByte ){
+    /* The write failed, or the filter did not fit the pages reserved.  Fall
+    ** back to no filter rather than leave one that reads back truncated, and
+    ** hand the pages back: nothing on disk references them and this was the
+    ** most recent reservation, so rewinding the cursor is exact. */
+    pFS->iBloomNextPg = iPg0;
+    if( bNewBlk ){
+      int iBlk = pFS->iBloomBlk;
+      int rc2;
+      pFS->iBloomBlk = 0;
+      pFS->iBloomNextPg = 0;
+      pFS->iBloomLastPg = 0;
+      rc2 = lsmBlockRefree(pFS->pDb, iBlk);
+      /* A failure here takes priority: it leaves iBlk allocated but
+      ** reconciled nowhere, which is worse than whatever brought us here. */
+      if( rc2!=LSM_OK ) rc = rc2;
+    }
+    return rc;
+  }
+
+  *piBloom = iPg0;
+  /* A freed filter's block can be handed straight back out, so any cached
+  ** entry under this page number would now be a different filter entirely. */
+  fsBloomCacheForget(pFS, *piBloom);
+  return LSM_OK;
+}
+
+/*
+** Read back a filter written by lsmFsBloomPersistWrite().  *paOut is
+** allocated here (the caller frees it with lsmFree()), or set to 0 when
+** there is no filter or it could not be read.
+*/
+int lsmFsBloomPersistRead(
+  FileSystem *pFS,
+  LsmPgno iBloom,
+  int nByte,
+  u8 **paOut
+){
+  int rc = LSM_OK;
+  int nPagePerBlock = (int)(pFS->nBlocksize / pFS->nPagesize);
+  u8 *aOut;
+  int nOff = 0;
+  int i;
+  lsm_env *pEnv = pFS->pEnv;
+
+  *paOut = 0;
+  if( iBloom==0 || nByte<=0 ) return LSM_OK;
+
+  aOut = (u8 *)lsmMallocRc(pEnv, nByte, &rc);
+  if( rc!=LSM_OK ) return rc;
+
+  for(i=0; i<nPagePerBlock && nOff<nByte && rc==LSM_OK; i++){
+    LsmPgno iPg = iBloom + i;
+    Page *pPg = 0;
+    int nUsable;
+    u8 *aData;
+    int nCopy;
+
+    rc = fsPageGet(pFS, 0, iPg, 0, &pPg, 0);
+    if( rc!=LSM_OK || pPg==0 ) break;
+
+    aData = lsmFsPageData(pPg, &nUsable);
+    nCopy = LSM_MIN(nUsable, nByte-nOff);
+    memcpy(&aOut[nOff], aData, nCopy);
+    nOff += nCopy;
+
+    {
+      int rc2 = lsmFsPageRelease(pPg);
+      if( rc==LSM_OK ) rc = rc2;
+    }
+  }
+
+  if( rc!=LSM_OK || nOff<nByte ){
+    lsmFree(pEnv, aOut);
+    return rc;
+  }
+  *paOut = aOut;
+  return LSM_OK;
+}
+
+/*
+** IN-MEMORY CACHE OF PERSISTED FILTERS
+**
+** Without this the feature cannot pay for itself.  lsmFsBloomPersistRead()
+** allocates a buffer the size of the whole filter and copies it out of
+** however many pages it spans, every call, in order to test a handful of
+** bits -- several times the cost of the b-tree descent the check exists to
+** avoid.  A check has to be cheap relative to a seek or the whole thing is
+** a loss.
+**
+** Keyed on iBloom, which is what identifies a filter.  Exactly three events
+** can make an entry stale, and all three drop it: the filter's block is
+** freed, a filter is written at a page a freed one used to occupy, or a
+** block move renumbers iBloom.  The last flushes the whole cache rather
+** than following the renumbering -- block moves are rare, and getting it
+** subtly wrong would mean reading another segment's filter and reporting a
+** key as absent when it is present.
+*/
+static void fsBloomCacheDrop(FileSystem *pFS, int i){
+  if( pFS->aBloomCache[i].aData ){
+    pFS->nBloomCacheByte -= pFS->aBloomCache[i].nByte;
+    lsmFree(pFS->pEnv, pFS->aBloomCache[i].aData);
+  }
+  pFS->aBloomCache[i].aData = 0;
+  pFS->aBloomCache[i].iBloom = 0;
+  pFS->aBloomCache[i].nByte = 0;
+}
+
+void lsmFsBloomCacheFlush(FileSystem *pFS){
+  int i;
+  for(i=0; i<FS_BLOOM_CACHE_N; i++) fsBloomCacheDrop(pFS, i);
+  assert( pFS->nBloomCacheByte==0 );
+}
+
+static void fsBloomCacheForget(FileSystem *pFS, LsmPgno iBloom){
+  int i;
+  if( iBloom==0 ) return;
+  for(i=0; i<FS_BLOOM_CACHE_N; i++){
+    if( pFS->aBloomCache[i].iBloom==iBloom ) fsBloomCacheDrop(pFS, i);
+  }
+}
+
+/*
+** Borrowed pointer to the filter at iBloom, reading and caching it on first
+** use.  *paOut is owned by the cache: do not free it, and do not hold it
+** across anything that could evict (another lsmFsBloomGet(), a block move,
+** a segment delete).  *paOut is 0 when there is no filter or it could not
+** be read, which callers must treat as "maybe", never as "absent".
+*/
+int lsmFsBloomGet(FileSystem *pFS, LsmPgno iBloom, int nByte, u8 **paOut){
+  int i;
+  int rc;
+  u8 *aData = 0;
+
+  *paOut = 0;
+  if( iBloom==0 || nByte<=0 ) return LSM_OK;
+
+  for(i=0; i<FS_BLOOM_CACHE_N; i++){
+    if( pFS->aBloomCache[i].iBloom==iBloom
+     && pFS->aBloomCache[i].nByte==nByte
+     && pFS->aBloomCache[i].aData
+    ){
+      *paOut = pFS->aBloomCache[i].aData;
+      return LSM_OK;
+    }
+  }
+
+  rc = lsmFsBloomPersistRead(pFS, iBloom, nByte, &aData);
+  if( rc!=LSM_OK || aData==0 ) return rc;
+
+  if( nByte<=FS_BLOOM_CACHE_MAX ){
+    /* Install it, evicting round-robin to stay inside the byte budget. */
+    while( pFS->nBloomCacheByte+nByte>FS_BLOOM_CACHE_MAX ){
+      fsBloomCacheDrop(pFS, pFS->iBloomCacheNext);
+      pFS->iBloomCacheNext = (pFS->iBloomCacheNext+1) % FS_BLOOM_CACHE_N;
+    }
+    for(i=0; i<FS_BLOOM_CACHE_N; i++){
+      if( pFS->aBloomCache[i].aData==0 ) break;
+    }
+    if( i==FS_BLOOM_CACHE_N ){
+      i = pFS->iBloomCacheNext;
+      pFS->iBloomCacheNext = (pFS->iBloomCacheNext+1) % FS_BLOOM_CACHE_N;
+      fsBloomCacheDrop(pFS, i);
+    }
+    pFS->aBloomCache[i].iBloom = iBloom;
+    pFS->aBloomCache[i].nByte = nByte;
+    pFS->aBloomCache[i].aData = aData;
+    pFS->nBloomCacheByte += nByte;
+    *paOut = aData;
+    return LSM_OK;
+  }
+
+  /* Too big to cache.  Rather than hand back something with different
+  ** ownership rules, drop it and report no filter: a missed skip, never a
+  ** wrong answer. */
+  lsmFree(pFS->pEnv, aData);
+  return LSM_OK;
+}
+
+/*
+** Release a segment's filter, called when the owning segment is deleted.
+**
+** Blocks are shared, so the block can only be freed once no live filter
+** remains on it.  "Live" means reachable from pSnap under a different
+** iBloom -- the segment being deleted may itself still be linked there, so
+** entries with this same iBloom are what we are freeing and do not count.
+**
+** The block currently being filled is never freed even when it looks empty:
+** a filter written moments ago, for a segment not yet linked into pSnap,
+** lives there.  Leaving that one block alone costs at most one block and
+** removes the ordering assumption entirely.
+*/
+int lsmFsBloomPersistFree(FileSystem *pFS, Snapshot *pSnap, LsmPgno iBloom){
+  fsBloomCacheForget(pFS, iBloom);
+  if( iBloom!=0 && pFS->pCompress==0 ){
+    int iBlk = fsPageToBlock(pFS, iBloom);
+    if( iBlk==pFS->iBloomBlk ) return LSM_OK;
+    if( fsBloomBlockHasFilter(pFS, pSnap, iBlk, iBloom) ) return LSM_OK;
+    return lsmBlockFree(pFS->pDb, iBlk);
+  }
+  return LSM_OK;
+}
+
 int lsmFsSortedDelete(
   FileSystem *pFS, 
   Snapshot *pSnapshot,
@@ -1799,6 +2201,15 @@ int lsmFsSortedDelete(
       assert( pDel->pRedirect==&pSnapshot->redirect );
       pSnapshot->redirect.n = 0;
     }
+
+    /* Release this segment's bloom filter.  Its block is shared with other
+    ** filters, so it only goes back on the free list once none of them is
+    ** reachable from pSnapshot any more. */
+    if( rc==LSM_OK ){
+      rc = lsmFsBloomPersistFree(pFS, pSnapshot, pDel->iBloom);
+    }
+    pDel->iBloom = 0;
+    pDel->nBloomByte = 0;
 
     if( bZero ) memset(pDel, 0, sizeof(Segment));
   }
@@ -2450,6 +2861,14 @@ int lsmFsMoveBlock(FileSystem *pFS, Segment *pSeg, int iTo, int iFrom){
   fsMovePage(pFS, iTo, iFrom, &pSeg->iFirst);
   fsMovePage(pFS, iTo, iFrom, &pSeg->iLastPg);
   fsMovePage(pFS, iTo, iFrom, &pSeg->iRoot);
+  /* iBloom is a page number in a block of its own, so a block move of this
+  ** segment's run never renumbers it -- but the bloom cache is keyed on that
+  ** page number, so the whole cache is dropped rather than reasoning about
+  ** which entries a move can and cannot reach.  Block moves are rare; a
+  ** stale entry would mean reading another segment's filter and reporting a
+  ** key as absent when it is present. */
+  fsMovePage(pFS, iTo, iFrom, &pSeg->iBloom);
+  lsmFsBloomCacheFlush(pFS);
 
   return rc;
 }

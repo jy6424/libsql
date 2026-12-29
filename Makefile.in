@@ -982,6 +982,14 @@ lsmsql-rel$(TEXE):	shell.c sqlite3-lsm.c $(LSMSRC)
 	$(BENCH_CC) $(READLINE_FLAGS) $(SHELL_OPT) $(LSMBT_OPT) $(LSMFLAGS) -o $@ \
 		shell.c sqlite3-lsm.c $(LSMSRC) $(LIBREADLINE) $(TLIBS)
 
+# The same build with the persisted bloom filters compiled out.  The two
+# agree on the checkpoint format, so one store can be opened by either, and
+# any difference in what a query returns is a bug in the filters.
+lsmsql-nobloom$(TEXE):	shell.c sqlite3-lsm.c $(LSMSRC)
+	$(BENCH_CC) $(READLINE_FLAGS) $(SHELL_OPT) $(LSMBT_OPT) $(LSMFLAGS) \
+		-DLSM_BLOOM=0 -o $@ \
+		shell.c sqlite3-lsm.c $(LSMSRC) $(LIBREADLINE) $(TLIBS)
+
 sqlite3r.h: sqlite3.h has_tclsh84
 	$(TCLSH_CMD) $(TOP)/tool/mksqlite3h.tcl $(TOP) --enable-recover >sqlite3r.h
 

@@ -73,4 +73,5 @@ test_libsql_f16
 /lsmsql
 /lsmsql-rel
 /sqlite3-rel
+/lsmsql-nobloom
 *.dSYM/
